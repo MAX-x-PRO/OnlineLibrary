@@ -19,4 +19,8 @@
     <Folder Include="Unit\" />
   </ItemGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\OnlineLibrary.Api\OnlineLibrary.Api.csproj" />
+  </ItemGroup>
+
 </Project>
