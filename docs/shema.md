@@ -364,6 +364,7 @@ erDiagram
 Індекси:
 - `idx_rate_book_status_created` на `(book_isbn, status, created_at DESC) WHERE deleted_at IS NULL` — стрічка відгуків книги та черга модерації.
 - `idx_rate_user_created` на `(user_id, created_at DESC) WHERE deleted_at IS NULL` — історія відгуків користувача.
+- `uq_rate_active_review` на `(user_id, book_isbn) WHERE type = 'review' AND deleted_at IS NULL` — максимум одна активна рецензія на книгу від одного користувача
 
 Зв'язки:
 - `N..1` до `users` та `book`.
@@ -486,3 +487,4 @@ erDiagram
 - Для складених `UNIQUE`-обмежень асоціативних таблиць створено **зворотні індекси** на другий стовпець (`book_author(book_isbn)`, `book_genre(genre_id)`, `book_on_shelf(shelf_id)`, `on_user_subscription(subscribed_on_id)`, `on_genre_subscription(genre_id)`), оскільки B-tree працює ефективно за лівим префіксом.
 - Для таблиць із `deleted_at` використано **часткові індекси (`WHERE deleted_at IS NULL`)**, щоб зменшити розмір індексів і прискорити типові запити активних даних.
 - Для пошуку за підрядком назви (`ILIKE '%...%'`) використано **GIN-індекс із `pg_trgm`**, бо звичайний B-tree такий пошук не прискорює.
+- Усього в окремій міграції `002_add_indexes.sql` створюється **18 явних індексів** (12 B-tree, 1 GIN `pg_trgm` та 5 часткових `UNIQUE`-індексів, включно з `uq_rate_active_review`).
