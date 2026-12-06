@@ -1,4 +1,4 @@
-﻿# Реєстр архітектурних рішень (ADR)
+# Реєстр архітектурних рішень (ADR)
 
 | № | Рішення | Статус |
 |---|---|---|
@@ -17,3 +17,4 @@
 | [0013](0013-rate-moderation-and-uniqueness.md) | Правила для відгуків (`rate`) та унікальність рецензій | Accepted |
 | [0014](0014-seeding-and-test-cleanup.md) | Ручний `migrations/seed.sql` та очищення `TRUNCATE ... CASCADE` | Accepted |
 | [0015](0015-project-scope-full.md) | Повне покриття всіх 13 таблиць | Accepted |
+| [0016](0016-ef-core-query-filters-dependents.md) | Глобальні фільтри EF Core для залежних таблиць при м'якому видаленні | Accepted |
