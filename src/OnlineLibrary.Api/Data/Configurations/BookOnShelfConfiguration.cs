@@ -44,5 +44,7 @@ public class BookOnShelfConfiguration : IEntityTypeConfiguration<BookOnShelf>
             .WithMany(s => s.BooksOnShelf)
             .HasForeignKey(x => x.ShelfId)
             .OnDelete(DeleteBehavior.Cascade);
+
+        builder.HasQueryFilter(x => x.Book!.DeletedAt == null);
     }
 }

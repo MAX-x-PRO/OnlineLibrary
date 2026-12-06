@@ -50,5 +50,7 @@ public class OnGenreSubscriptionConfiguration : IEntityTypeConfiguration<OnGenre
             .WithMany(g => g.Subscribers)
             .HasForeignKey(x => x.GenreId)
             .OnDelete(DeleteBehavior.Cascade);
+
+        builder.HasQueryFilter(x => x.Subscriber!.DeletedAt == null);
     }
 }

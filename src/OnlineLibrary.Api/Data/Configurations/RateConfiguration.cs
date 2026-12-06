@@ -40,7 +40,6 @@ public class RateConfiguration : IEntityTypeConfiguration<Rate>
         builder.Property(x => x.Status)
             .HasColumnName("status")
             .HasColumnType("rate_status")
-            .HasDefaultValue(RateStatus.Pending)
             .IsRequired();
 
         builder.Property(x => x.CreatedAt)

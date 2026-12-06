@@ -50,5 +50,7 @@ public class OnUserSubscriptionConfiguration : IEntityTypeConfiguration<OnUserSu
             .WithMany(u => u.Followers)
             .HasForeignKey(x => x.SubscribedOnId)
             .OnDelete(DeleteBehavior.Cascade);
+
+        builder.HasQueryFilter(x => x.Subscriber!.DeletedAt == null && x.SubscribedOn!.DeletedAt == null);
     }
 }

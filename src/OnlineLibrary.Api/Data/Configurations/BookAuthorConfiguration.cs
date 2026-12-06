@@ -38,5 +38,8 @@ public class BookAuthorConfiguration : IEntityTypeConfiguration<BookAuthor>
             .WithMany(b => b.BookAuthors)
             .HasForeignKey(x => x.BookIsbn)
             .OnDelete(DeleteBehavior.Cascade);
+
+        // keep co-author link after user soft-delete
+        builder.HasQueryFilter(x => x.Book!.DeletedAt == null);
     }
 }

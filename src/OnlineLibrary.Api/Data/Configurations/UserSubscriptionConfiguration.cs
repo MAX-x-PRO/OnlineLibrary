@@ -46,5 +46,7 @@ public class UserSubscriptionConfiguration : IEntityTypeConfiguration<UserSubscr
             .WithOne(u => u.Subscription)
             .HasForeignKey<UserSubscription>(x => x.UserId)
             .OnDelete(DeleteBehavior.Cascade);
+
+        builder.HasQueryFilter(x => x.User!.DeletedAt == null);
     }
 }

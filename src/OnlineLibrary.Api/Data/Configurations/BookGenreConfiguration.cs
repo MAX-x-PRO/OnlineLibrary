@@ -38,5 +38,7 @@ public class BookGenreConfiguration : IEntityTypeConfiguration<BookGenre>
             .WithMany(g => g.BookGenres)
             .HasForeignKey(x => x.GenreId)
             .OnDelete(DeleteBehavior.Cascade);
+
+        builder.HasQueryFilter(x => x.Book!.DeletedAt == null);
     }
 }

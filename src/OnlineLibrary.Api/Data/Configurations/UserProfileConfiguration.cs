@@ -47,5 +47,7 @@ public class UserProfileConfiguration : IEntityTypeConfiguration<UserProfile>
             .WithOne(u => u.Profile)
             .HasForeignKey<UserProfile>(x => x.UserId)
             .OnDelete(DeleteBehavior.Cascade);
+
+        builder.HasQueryFilter(x => x.User!.DeletedAt == null);
     }
 }

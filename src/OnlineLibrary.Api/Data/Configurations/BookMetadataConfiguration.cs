@@ -38,5 +38,7 @@ public class BookMetadataConfiguration : IEntityTypeConfiguration<BookMetadata>
             .WithOne(b => b.Metadata)
             .HasForeignKey<BookMetadata>(x => x.BookIsbn)
             .OnDelete(DeleteBehavior.Cascade);
+
+        builder.HasQueryFilter(x => x.Book!.DeletedAt == null);
     }
 }
