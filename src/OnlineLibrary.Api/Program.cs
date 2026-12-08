@@ -2,10 +2,12 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Npgsql;
 using OnlineLibrary.Api.Data;
 using OnlineLibrary.Api.Exceptions;
 using OnlineLibrary.Api.Models.Enums;
+using OnlineLibrary.Api.Repositories;
 using OnlineLibrary.Api.Services;
 using Scalar.AspNetCore;
 
@@ -45,9 +47,17 @@ builder.Services.AddDbContext<AppDbContext>(options =>
             npgsql.MapEnum<RateType>("rate_type");
             npgsql.MapEnum<RateStatus>("rate_status");
         })
-        .UseSnakeCaseNamingConvention());
+        .UseSnakeCaseNamingConvention()
+        .ConfigureWarnings(warnings =>
+            warnings.Ignore(CoreEventId.PossibleIncorrectRequiredNavigationWithQueryFilterInteractionWarning)));
 
 builder.Services.AddSingleton<IPasswordHasher, PasswordHasher>();
+
+builder.Services.AddScoped<IUserRepository, UserRepository>();
+builder.Services.AddScoped<IGenreRepository, GenreRepository>();
+builder.Services.AddScoped<IActorGuard, ActorGuard>();
+builder.Services.AddScoped<IUserService, UserService>();
+builder.Services.AddScoped<IGenreService, GenreService>();
 
 builder.Services.AddProblemDetails();
 builder.Services.AddExceptionHandler<GlobalExceptionHandler>();
