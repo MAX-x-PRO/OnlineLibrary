@@ -154,4 +154,171 @@ public sealed class BookService(
         var normalizedIsbn = NormalizeAndValidateIsbn(isbn);
         return await LoadDetailsDtoAsync(normalizedIsbn, cancellationToken);
     }
+
+    public async Task<BookDetailsDto> CreateAsync(CreateBookRequest request, CancellationToken cancellationToken = default)
+    {
+        var actor = await actorGuard.EnsureActiveUserAsync(request.ActorUserId, cancellationToken);
+
+        var normalizedIsbn = NormalizeAndValidateIsbn(request.Isbn);
+        var normalizedTitle = NormalizeAndValidateTitle(request.Title);
+
+        ValidateEnums(request.Status, request.SubscriptionLevel, request.Language);
+
+        if (request.Status == BookStatus.Archived)
+        {
+            throw new DomainValidationException("Нову книгу не можна створити одразу в архівному статусі.");
+        }
+
+        if (request.Pages is <= 0)
+        {
+            throw new DomainValidationException("Кількість сторінок має бути більшою за 0.");
+        }
+
+        var distinctAuthorIds = NormalizeDistinctIds(request.AuthorIds, "автора");
+        var distinctGenreIds = NormalizeDistinctIds(request.GenreIds, "жанру");
+
+        if (actor.Role == UserRole.User && !distinctAuthorIds.Contains(actor.Id))
+        {
+            throw new ForbiddenException("Звичайний користувач може створювати книгу лише за власного авторства або співавторства.");
+        }
+
+        await EnsureAuthorsExistAsync(distinctAuthorIds, cancellationToken);
+        await EnsureGenresExistAsync(distinctGenreIds, cancellationToken);
+
+        var now = DateTimeOffset.UtcNow;
+        var publicationDate = request.PublicationDate;
+        if (request.Status == BookStatus.Published && publicationDate is null)
+        {
+            publicationDate = DateOnly.FromDateTime(now.UtcDateTime);
+        }
+
+        var book = new Book
+        {
+            Isbn = normalizedIsbn,
+            Title = normalizedTitle,
+            Status = request.Status,
+            SubscriptionLevel = request.SubscriptionLevel,
+            CreatedAt = now,
+            UpdatedAt = now,
+            DeletedAt = null,
+            Version = 1
+        };
+
+        var metadata = new BookMetadata
+        {
+            BookIsbn = normalizedIsbn,
+            Description = NormalizeOptional(request.Description),
+            PublicationDate = publicationDate,
+            Pages = request.Pages,
+            Language = request.Language
+        };
+
+        await bookRepository.CreateWithDetailsAsync(book, metadata, distinctAuthorIds, distinctGenreIds, cancellationToken);
+        return await LoadDetailsDtoAsync(normalizedIsbn, cancellationToken);
+    }
+
+    public async Task<BookDetailsDto> UpdateAsync(string isbn, UpdateBookRequest request, CancellationToken cancellationToken = default)
+    {
+        var normalizedIsbn = NormalizeAndValidateIsbn(isbn);
+        var actor = await actorGuard.EnsureActiveUserAsync(request.ActorUserId, cancellationToken);
+
+        var existing = await bookRepository.GetByIsbnWithRelationsAsync(normalizedIsbn, asNoTracking: true, cancellationToken)
+            ?? throw new NotFoundException($"Активну книгу з ISBN '{normalizedIsbn}' не знайдено.");
+
+        EnsureCanManageBook(actor, existing);
+
+        if (existing.Version != request.ExpectedVersion)
+        {
+            throw new ConflictException(
+                $"Версія книги '{normalizedIsbn}' застаріла (очікувалась {request.ExpectedVersion}, поточна {existing.Version}). Оновіть дані та повторіть спробу.");
+        }
+
+        var normalizedTitle = NormalizeAndValidateTitle(request.Title);
+        ValidateEnums(request.Status, request.SubscriptionLevel, request.Language);
+
+        if (request.Pages is <= 0)
+        {
+            throw new DomainValidationException("Кількість сторінок має бути більшою за 0.");
+        }
+
+        ValidateStatusTransition(existing.Status, request.Status);
+
+        var distinctAuthorIds = NormalizeDistinctIds(request.AuthorIds, "автора");
+        var distinctGenreIds = NormalizeDistinctIds(request.GenreIds, "жанру");
+
+        await EnsureAuthorsExistAsync(distinctAuthorIds, cancellationToken);
+        await EnsureGenresExistAsync(distinctGenreIds, cancellationToken);
+
+        var publicationDate = request.PublicationDate;
+        if (request.Status == BookStatus.Published && publicationDate is null)
+        {
+            publicationDate = existing.Metadata?.PublicationDate ?? DateOnly.FromDateTime(DateTime.UtcNow);
+        }
+
+        var updateData = new BookUpdateData(
+            normalizedTitle,
+            request.Status,
+            request.SubscriptionLevel,
+            NormalizeOptional(request.Description),
+            publicationDate,
+            request.Pages,
+            request.Language,
+            distinctAuthorIds,
+            distinctGenreIds);
+
+        await bookRepository.UpdateWithOptimisticLockAsync(
+            normalizedIsbn,
+            request.ExpectedVersion,
+            updateData,
+            cancellationToken);
+
+        return await LoadDetailsDtoAsync(normalizedIsbn, cancellationToken);
+    }
+
+    public async Task<BookDetailsDto> ChangeStatusAsync(
+        string isbn,
+        ChangeBookStatusRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        var normalizedIsbn = NormalizeAndValidateIsbn(isbn);
+        var actor = await actorGuard.EnsureActiveUserAsync(request.ActorUserId, cancellationToken);
+
+        if (!Enum.IsDefined(request.NewStatus))
+        {
+            throw new DomainValidationException("Вказано некоректний статус книги.");
+        }
+
+        var existing = await bookRepository.GetByIsbnWithRelationsAsync(normalizedIsbn, asNoTracking: true, cancellationToken)
+            ?? throw new NotFoundException($"Активну книгу з ISBN '{normalizedIsbn}' не знайдено.");
+
+        EnsureCanManageBook(actor, existing);
+
+        if (existing.Version != request.ExpectedVersion)
+        {
+            throw new ConflictException(
+                $"Версія книги '{normalizedIsbn}' застаріла (очікувалась {request.ExpectedVersion}, поточна {existing.Version}). Оновіть дані та повторіть спробу.");
+        }
+
+        if (existing.Status == request.NewStatus)
+        {
+            throw new ConflictException($"Книга '{normalizedIsbn}' вже перебуває у статусі '{FormatStatus(existing.Status)}'.");
+        }
+
+        ValidateStatusTransition(existing.Status, request.NewStatus);
+
+        DateOnly? publicationDate = null;
+        if (request.NewStatus == BookStatus.Published && existing.Metadata?.PublicationDate is null)
+        {
+            publicationDate = DateOnly.FromDateTime(DateTime.UtcNow);
+        }
+
+        await bookRepository.ChangeStatusWithOptimisticLockAsync(
+            normalizedIsbn,
+            request.ExpectedVersion,
+            request.NewStatus,
+            publicationDate,
+            cancellationToken);
+
+        return await LoadDetailsDtoAsync(normalizedIsbn, cancellationToken);
+    }
 }
