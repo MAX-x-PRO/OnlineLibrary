@@ -79,4 +79,127 @@ public sealed class BookRepository(AppDbContext dbContext) : IBookRepository
 
         return query.FirstOrDefaultAsync(b => b.Isbn == isbn, cancellationToken);
     }
+
+    public async Task<(IReadOnlyList<Book> Items, int TotalCount, IReadOnlyDictionary<Guid, string> AuthorNicknames)> GetCatalogPagedAsync(
+        BookCatalogFilter filter,
+        CancellationToken cancellationToken = default)
+    {
+        var baseQuery = dbContext.Books.AsNoTracking();
+
+        if (!string.IsNullOrWhiteSpace(filter.Search))
+        {
+            var escaped = EscapeLikePattern(filter.Search.Trim());
+            var pattern = $"%{escaped}%";
+            baseQuery = baseQuery.Where(b => EF.Functions.ILike(b.Title, pattern, "\\"));
+        }
+
+        if (filter.Status.HasValue)
+        {
+            baseQuery = baseQuery.Where(b => b.Status == filter.Status.Value);
+        }
+
+        if (filter.SubscriptionLevel.HasValue)
+        {
+            baseQuery = baseQuery.Where(b => b.SubscriptionLevel == filter.SubscriptionLevel.Value);
+        }
+
+        if (filter.Language.HasValue)
+        {
+            baseQuery = baseQuery.Where(b => b.Metadata != null && b.Metadata.Language == filter.Language.Value);
+        }
+
+        if (filter.MinPages.HasValue)
+        {
+            baseQuery = baseQuery.Where(b => b.Metadata != null && b.Metadata.Pages >= filter.MinPages.Value);
+        }
+
+        if (filter.MaxPages.HasValue)
+        {
+            baseQuery = baseQuery.Where(b => b.Metadata != null && b.Metadata.Pages <= filter.MaxPages.Value);
+        }
+
+        if (filter.PublishedFrom.HasValue)
+        {
+            baseQuery = baseQuery.Where(b => b.Metadata != null && b.Metadata.PublicationDate >= filter.PublishedFrom.Value);
+        }
+
+        if (filter.PublishedTo.HasValue)
+        {
+            baseQuery = baseQuery.Where(b => b.Metadata != null && b.Metadata.PublicationDate <= filter.PublishedTo.Value);
+        }
+
+        if (filter.AuthorId.HasValue)
+        {
+            var authorId = filter.AuthorId.Value;
+            baseQuery = baseQuery.Where(b => b.BookAuthors.Any(ba => ba.UserId == authorId));
+        }
+
+        if (filter.GenreIds is { Count: > 0 })
+        {
+            var genreIds = filter.GenreIds;
+            baseQuery = baseQuery.Where(b => b.BookGenres.Any(bg => genreIds.Contains(bg.GenreId)));
+        }
+
+        var totalCount = await baseQuery.CountAsync(cancellationToken);
+        if (totalCount == 0)
+        {
+            return ([], 0, new Dictionary<Guid, string>());
+        }
+
+        var orderedQuery = ApplySorting(baseQuery, filter.SortBy, filter.Descending);
+
+        var items = await orderedQuery
+            .Include(b => b.Metadata)
+            .Include(b => b.BookAuthors)
+            .Include(b => b.BookGenres)
+                .ThenInclude(bg => bg.Genre)
+            .Skip((filter.Page - 1) * filter.PageSize)
+            .Take(filter.PageSize)
+            .ToListAsync(cancellationToken);
+
+        var authorIds = items
+            .SelectMany(b => b.BookAuthors)
+            .Select(ba => ba.UserId)
+            .Distinct()
+            .ToList();
+
+        var authorNicknames = await GetAuthorNicknamesAsync(authorIds, cancellationToken);
+        return (items, totalCount, authorNicknames);
+    }
+
+    public async Task CreateWithDetailsAsync(
+        Book book,
+        BookMetadata metadata,
+        IReadOnlyCollection<Guid> authorIds,
+        IReadOnlyCollection<Guid> genreIds,
+        CancellationToken cancellationToken = default)
+    {
+        await using var transaction = await dbContext.Database.BeginTransactionAsync(cancellationToken);
+
+        dbContext.Books.Add(book);
+        dbContext.BookMetadata.Add(metadata);
+
+        foreach (var authorId in authorIds)
+        {
+            dbContext.BookAuthors.Add(new BookAuthor
+            {
+                Id = Guid.NewGuid(),
+                UserId = authorId,
+                BookIsbn = book.Isbn
+            });
+        }
+
+        foreach (var genreId in genreIds)
+        {
+            dbContext.BookGenres.Add(new BookGenre
+            {
+                Id = Guid.NewGuid(),
+                BookIsbn = book.Isbn,
+                GenreId = genreId
+            });
+        }
+
+        await dbContext.SaveChangesAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+    }
 }
