@@ -321,4 +321,150 @@ public sealed class BookService(
 
         return await LoadDetailsDtoAsync(normalizedIsbn, cancellationToken);
     }
+
+    public async Task DeleteAsync(string isbn, Guid actorUserId, CancellationToken cancellationToken = default)
+    {
+        var normalizedIsbn = NormalizeAndValidateIsbn(isbn);
+        var actor = await actorGuard.EnsureActiveUserAsync(actorUserId, cancellationToken);
+
+        var existing = await bookRepository.GetByIsbnWithRelationsAsync(normalizedIsbn, asNoTracking: true, cancellationToken)
+            ?? throw new NotFoundException($"Активну книгу з ISBN '{normalizedIsbn}' не знайдено.");
+
+        EnsureCanManageBook(actor, existing);
+
+        await bookRepository.DeleteHybridAsync(normalizedIsbn, cancellationToken);
+    }
+
+    private async Task<BookDetailsDto> LoadDetailsDtoAsync(string isbn, CancellationToken cancellationToken)
+    {
+        var book = await bookRepository.GetByIsbnWithRelationsAsync(isbn, asNoTracking: true, cancellationToken)
+            ?? throw new NotFoundException($"Активну книгу з ISBN '{isbn}' не знайдено.");
+
+        var authorIds = book.BookAuthors.Select(ba => ba.UserId).Distinct().ToList();
+        var authorNicknames = await bookRepository.GetAuthorNicknamesAsync(authorIds, cancellationToken);
+        return book.ToDetailsDto(authorNicknames);
+    }
+
+    private async Task EnsureAuthorsExistAsync(IReadOnlyCollection<Guid> authorIds, CancellationToken cancellationToken)
+    {
+        var existingAuthorIds = await bookRepository.GetActiveAuthorIdsAsync(authorIds, cancellationToken);
+        var missingAuthorId = authorIds.FirstOrDefault(id => !existingAuthorIds.Contains(id));
+        if (missingAuthorId != Guid.Empty)
+        {
+            throw new NotFoundException($"Активного автора з ідентифікатором '{missingAuthorId}' не знайдено.");
+        }
+    }
+
+    private async Task EnsureGenresExistAsync(IReadOnlyCollection<Guid> genreIds, CancellationToken cancellationToken)
+    {
+        var existingGenreIds = await bookRepository.GetExistingGenreIdsAsync(genreIds, cancellationToken);
+        var missingGenreId = genreIds.FirstOrDefault(id => !existingGenreIds.Contains(id));
+        if (missingGenreId != Guid.Empty)
+        {
+            throw new NotFoundException($"Жанр із ідентифікатором '{missingGenreId}' не знайдено.");
+        }
+    }
+
+    private static void EnsureCanManageBook(User actor, Book book)
+    {
+        var isPrivileged = actor.Role is UserRole.Mod or UserRole.Admin;
+        var isAuthor = book.BookAuthors.Any(ba => ba.UserId == actor.Id);
+
+        if (!isPrivileged && !isAuthor)
+        {
+            throw new ForbiddenException("Редагувати або видаляти книгу можуть лише її автори, модератори або адміністратори.");
+        }
+    }
+
+    private static void ValidateStatusTransition(BookStatus current, BookStatus next)
+    {
+        if (current == next)
+        {
+            return;
+        }
+
+        switch (current, next)
+        {
+            case (BookStatus.Draft, BookStatus.Published):
+            case (BookStatus.Published, BookStatus.Archived):
+            case (BookStatus.Archived, BookStatus.Published):
+                return;
+            case (BookStatus.Published, BookStatus.Draft):
+                throw new ConflictException("Опубліковану книгу не можна повернути у статус чернетки; використайте архівацію.");
+            case (BookStatus.Archived, BookStatus.Draft):
+                throw new ConflictException("Архівовану книгу не можна повернути у статус чернетки.");
+            case (BookStatus.Draft, BookStatus.Archived):
+                throw new ConflictException("Неопубліковану чернетку не можна архівувати без попередньої публікації.");
+            default:
+                throw new ConflictException($"Перехід статусу книги з '{FormatStatus(current)}' у '{FormatStatus(next)}' заборонено.");
+        }
+    }
+
+    private static string NormalizeAndValidateIsbn(string isbn)
+    {
+        var normalized = isbn?.Trim() ?? string.Empty;
+        if (normalized.Length is < 10 or > 20)
+        {
+            throw new DomainValidationException("ISBN книги має містити від 10 до 20 символів.");
+        }
+
+        return normalized;
+    }
+
+    private static string NormalizeAndValidateTitle(string title)
+    {
+        var normalized = title?.Trim() ?? string.Empty;
+        if (normalized.Length is < 1 or > 255)
+        {
+            throw new DomainValidationException("Назва книги має містити від 1 до 255 символів.");
+        }
+
+        return normalized;
+    }
+
+    private static void ValidateEnums(BookStatus status, SubscriptionLevel subscriptionLevel, BookLanguage language)
+    {
+        if (!Enum.IsDefined(status))
+        {
+            throw new DomainValidationException("Вказано некоректний статус книги.");
+        }
+
+        if (!Enum.IsDefined(subscriptionLevel))
+        {
+            throw new DomainValidationException("Вказано некоректний рівень підписки.");
+        }
+
+        if (!Enum.IsDefined(language))
+        {
+            throw new DomainValidationException("Вказано некоректну мову книги.");
+        }
+    }
+
+    private static List<Guid> NormalizeDistinctIds(IReadOnlyList<Guid>? ids, string entityLabelGenitive)
+    {
+        if (ids is null || ids.Count == 0)
+        {
+            throw new DomainValidationException($"Потрібно вказати щонайменше одного {entityLabelGenitive}.");
+        }
+
+        if (ids.Any(id => id == Guid.Empty))
+        {
+            throw new DomainValidationException($"Ідентифікатор {entityLabelGenitive} не може бути порожнім.");
+        }
+
+        return ids.Distinct().ToList();
+    }
+
+    private static string? NormalizeOptional(string? value)
+    {
+        return string.IsNullOrWhiteSpace(value) ? null : value.Trim();
+    }
+
+    private static string FormatStatus(BookStatus status) => status switch
+    {
+        BookStatus.Draft => "draft",
+        BookStatus.Published => "published",
+        BookStatus.Archived => "archived",
+        _ => status.ToString().ToLowerInvariant()
+    };
 }
