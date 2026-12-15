@@ -170,4 +170,161 @@ public sealed class AnalyticsRepository(AppDbContext dbContext) : IAnalyticsRepo
                 """)
             .ToListAsync(cancellationToken);
     }
+
+    public async Task<IReadOnlyList<MonthlyDynamicsRow>> GetMonthlyDynamicsAsync(
+        DateOnly startMonth,
+        DateOnly endMonth,
+        CancellationToken cancellationToken = default)
+    {
+        var startUtc = new DateTimeOffset(startMonth.Year, startMonth.Month, 1, 0, 0, 0, TimeSpan.Zero);
+        var nextAfterEnd = endMonth.AddMonths(1);
+        var endExclusiveUtc = new DateTimeOffset(nextAfterEnd.Year, nextAfterEnd.Month, 1, 0, 0, 0, TimeSpan.Zero);
+
+        return await dbContext.Database
+            .SqlQuery<MonthlyDynamicsRow>($"""
+                WITH months AS (
+                    SELECT gs::date AS month_start
+                    FROM generate_series(
+                        DATE_TRUNC('month', {startUtc} AT TIME ZONE 'UTC'),
+                        DATE_TRUNC('month', ({endExclusiveUtc} - INTERVAL '1 day') AT TIME ZONE 'UTC'),
+                        INTERVAL '1 month'
+                    ) AS gs
+                ),
+                initial_balances AS (
+                    SELECT
+                        (SELECT COUNT(*)::int FROM users AS u WHERE u.deleted_at IS NULL AND u.created_at < {startUtc}) AS users_before,
+                        (SELECT COUNT(*)::int FROM book AS b WHERE b.deleted_at IS NULL AND b.created_at < {startUtc}) AS books_before
+                ),
+                monthly_users AS (
+                    SELECT
+                        DATE_TRUNC('month', u.created_at AT TIME ZONE 'UTC')::date AS month_start,
+                        COUNT(u.id)::int AS new_users_count
+                    FROM users AS u
+                    WHERE u.deleted_at IS NULL
+                      AND u.created_at >= {startUtc}
+                      AND u.created_at < {endExclusiveUtc}
+                    GROUP BY DATE_TRUNC('month', u.created_at AT TIME ZONE 'UTC')::date
+                ),
+                monthly_books AS (
+                    SELECT
+                        DATE_TRUNC('month', b.created_at AT TIME ZONE 'UTC')::date AS month_start,
+                        COUNT(b.isbn)::int AS new_books_count
+                    FROM book AS b
+                    WHERE b.deleted_at IS NULL
+                      AND b.created_at >= {startUtc}
+                      AND b.created_at < {endExclusiveUtc}
+                    GROUP BY DATE_TRUNC('month', b.created_at AT TIME ZONE 'UTC')::date
+                ),
+                monthly_rates AS (
+                    SELECT
+                        DATE_TRUNC('month', r.created_at AT TIME ZONE 'UTC')::date AS month_start,
+                        COUNT(r.id)::int AS new_approved_rates_count,
+                        ROUND(AVG(r.rating) FILTER (WHERE r.rating IS NOT NULL)::numeric, 2) AS monthly_avg_rating
+                    FROM rate AS r
+                    INNER JOIN book AS b
+                        ON b.isbn = r.book_isbn
+                       AND b.deleted_at IS NULL
+                    WHERE r.deleted_at IS NULL
+                      AND r.status = 'approved'
+                      AND r.created_at >= {startUtc}
+                      AND r.created_at < {endExclusiveUtc}
+                    GROUP BY DATE_TRUNC('month', r.created_at AT TIME ZONE 'UTC')::date
+                ),
+                monthly_combined AS (
+                    SELECT
+                        m.month_start,
+                        COALESCE(mu.new_users_count, 0)::int AS new_users_count,
+                        COALESCE(mb.new_books_count, 0)::int AS new_books_count,
+                        COALESCE(mr.new_approved_rates_count, 0)::int AS new_approved_rates_count,
+                        mr.monthly_avg_rating,
+                        (COALESCE(mu.new_users_count, 0) + COALESCE(mb.new_books_count, 0) + COALESCE(mr.new_approved_rates_count, 0))::int AS total_monthly_activity,
+                        ib.users_before,
+                        ib.books_before
+                    FROM months AS m
+                    CROSS JOIN initial_balances AS ib
+                    LEFT JOIN monthly_users AS mu ON mu.month_start = m.month_start
+                    LEFT JOIN monthly_books AS mb ON mb.month_start = m.month_start
+                    LEFT JOIN monthly_rates AS mr ON mr.month_start = m.month_start
+                )
+                SELECT
+                    TO_CHAR(mc.month_start, 'YYYY-MM') AS month,
+                    mc.new_users_count,
+                    mc.new_books_count,
+                    mc.new_approved_rates_count,
+                    mc.monthly_avg_rating,
+                    mc.total_monthly_activity,
+                    LAG(mc.total_monthly_activity) OVER (ORDER BY mc.month_start)::int AS previous_month_activity,
+                    (mc.total_monthly_activity - LAG(mc.total_monthly_activity) OVER (ORDER BY mc.month_start))::int AS activity_delta,
+                    (mc.users_before + SUM(mc.new_users_count) OVER (ORDER BY mc.month_start ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))::int AS cumulative_users,
+                    (mc.books_before + SUM(mc.new_books_count) OVER (ORDER BY mc.month_start ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))::int AS cumulative_books
+                FROM monthly_combined AS mc
+                ORDER BY mc.month_start ASC
+                """)
+            .ToListAsync(cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<CatalogMatrixRow>> GetCatalogMatrixAsync(
+        bool includeDrafts,
+        CancellationToken cancellationToken = default)
+    {
+        return await dbContext.Database
+            .SqlQuery<CatalogMatrixRow>($"""
+                WITH book_shelf_stats AS (
+                    SELECT
+                        bos.book_isbn,
+                        COUNT(bos.id)::int AS shelf_additions
+                    FROM book_on_shelf AS bos
+                    INNER JOIN shelf AS s ON s.id = bos.shelf_id
+                    LEFT JOIN users AS u ON u.id = s.user_id
+                    WHERE s.user_id IS NULL OR u.deleted_at IS NULL
+                    GROUP BY bos.book_isbn
+                ),
+                book_rating_stats AS (
+                    SELECT
+                        r.book_isbn,
+                        COUNT(r.id)::int AS ratings_count,
+                        SUM(r.rating)::int AS ratings_sum
+                    FROM rate AS r
+                    WHERE r.deleted_at IS NULL
+                      AND r.status = 'approved'
+                      AND r.rating IS NOT NULL
+                    GROUP BY r.book_isbn
+                )
+                SELECT
+                    b.subscription_level::text AS subscription_level,
+                    bm.language::text AS language,
+                    COUNT(b.isbn)::int AS books_count,
+                    ROUND(AVG(bm.pages)::numeric, 1) AS avg_pages,
+                    MIN(bm.pages)::int AS min_pages,
+                    MAX(bm.pages)::int AS max_pages,
+                    COALESCE(SUM(bss.shelf_additions), 0)::int AS shelf_additions_count,
+                    COALESCE(SUM(brs.ratings_count), 0)::int AS approved_ratings_count,
+                    ROUND(
+                        SUM(brs.ratings_sum)::numeric / NULLIF(SUM(brs.ratings_count), 0),
+                        2
+                    ) AS avg_rating,
+                    COALESCE(
+                        ROUND(
+                            COUNT(b.isbn) * 100.0 / NULLIF(SUM(COUNT(b.isbn)) OVER (), 0),
+                            2
+                        ),
+                        0
+                    ) AS catalog_share_percent
+                FROM book AS b
+                INNER JOIN book_metadata AS bm ON bm.book_isbn = b.isbn
+                LEFT JOIN book_shelf_stats AS bss ON bss.book_isbn = b.isbn
+                LEFT JOIN book_rating_stats AS brs ON brs.book_isbn = b.isbn
+                WHERE b.deleted_at IS NULL
+                  AND ({includeDrafts} OR b.status IN ('published', 'archived'))
+                GROUP BY b.subscription_level, bm.language
+                ORDER BY
+                    CASE b.subscription_level
+                        WHEN 'guest' THEN 1
+                        WHEN 'basic' THEN 2
+                        WHEN 'premium' THEN 3
+                    END ASC,
+                    bm.language::text ASC
+                """)
+            .ToListAsync(cancellationToken);
+    }
 }
