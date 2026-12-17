@@ -153,4 +153,217 @@ public sealed class MappersAndDtoSecurityTests
         Assert.AreEqual(cycleA, subtree[0].Children[0].Id);
         Assert.IsEmpty(subtree[0].Children[0].Children);
     }
+
+    [TestMethod]
+    public void DomainMappers_BookShelfRateSubscriptionAnalytics_MapExpectedFields()
+    {
+        var now = DateTimeOffset.UtcNow;
+        var authorId = Guid.NewGuid();
+        var knownAuthorId = Guid.NewGuid();
+        var genreId = Guid.NewGuid();
+        var shelfId = Guid.NewGuid();
+        var rateId = Guid.NewGuid();
+        var subId = Guid.NewGuid();
+
+        var book = new Book
+        {
+            Isbn = "978-966-01-0001-1",
+            Title = "Тіні забутих предків",
+            Status = BookStatus.Published,
+            SubscriptionLevel = SubscriptionLevel.Basic,
+            Version = 2,
+            CreatedAt = now.AddDays(-5),
+            UpdatedAt = now,
+            Metadata = new BookMetadata
+            {
+                BookIsbn = "978-966-01-0001-1",
+                Description = "Класична повість",
+                PublicationDate = new DateOnly(1911, 1, 1),
+                Pages = 160,
+                Language = BookLanguage.Uk
+            },
+            BookAuthors =
+            [
+                new BookAuthor { Id = Guid.NewGuid(), UserId = knownAuthorId, BookIsbn = "978-966-01-0001-1" },
+                new BookAuthor { Id = Guid.NewGuid(), UserId = authorId, BookIsbn = "978-966-01-0001-1" }
+            ],
+            BookGenres =
+            [
+                new BookGenre
+                {
+                    Id = Guid.NewGuid(),
+                    BookIsbn = "978-966-01-0001-1",
+                    GenreId = genreId,
+                    Genre = new Genre { Id = genreId, Title = "Класика" }
+                }
+            ]
+        };
+
+        var authorMap = new Dictionary<Guid, string> { [knownAuthorId] = "kotsyubynsky" };
+
+        var bookSummary = book.ToSummaryDto(authorMap);
+        Assert.AreEqual(book.Isbn, bookSummary.Isbn);
+        Assert.AreEqual(BookLanguage.Uk, bookSummary.Language);
+        Assert.AreEqual(160, bookSummary.Pages);
+        Assert.HasCount(2, bookSummary.Authors);
+        Assert.AreEqual("kotsyubynsky", bookSummary.Authors[0].Nickname);
+        Assert.AreEqual("unknown", bookSummary.Authors[1].Nickname);
+        Assert.HasCount(1, bookSummary.Genres);
+        Assert.AreEqual("Класика", bookSummary.Genres[0].Title);
+
+        var bookDetails = book.ToDetailsDto(authorMap);
+        Assert.AreEqual("Класична повість", bookDetails.Metadata.Description);
+        Assert.AreEqual(2, bookDetails.Version);
+
+        var systemShelf = new Shelf
+        {
+            Id = shelfId,
+            UserId = null,
+            Title = "Вибір редакції",
+            Description = "Системна полиця",
+            CreatedAt = now.AddDays(-2),
+            UpdatedAt = now,
+            BooksOnShelf =
+            [
+                new BookOnShelf { Id = Guid.NewGuid(), ShelfId = shelfId, BookIsbn = book.Isbn, Book = book, AddedAt = now },
+                new BookOnShelf { Id = Guid.NewGuid(), ShelfId = shelfId, BookIsbn = "missing", Book = null, AddedAt = now.AddHours(-1) }
+            ]
+        };
+
+        var shelfSummary = systemShelf.ToSummaryDto();
+        Assert.IsTrue(shelfSummary.IsSystem);
+        Assert.AreEqual(1, shelfSummary.BookCount);
+
+        var shelfDetails = systemShelf.ToDetailsDto();
+        Assert.HasCount(1, shelfDetails.Books);
+        Assert.AreEqual(book.Isbn, shelfDetails.Books[0].BookIsbn);
+
+        var rate = new Rate
+        {
+            Id = rateId,
+            UserId = knownAuthorId,
+            BookIsbn = book.Isbn,
+            Type = RateType.Review,
+            Status = RateStatus.Approved,
+            Rating = 5,
+            Text = "Чудова книга",
+            Version = 4,
+            CreatedAt = now.AddDays(-1),
+            UpdatedAt = now
+        };
+
+        var rateDtos = new List<Rate> { rate }.ToDtoList(authorMap);
+        Assert.HasCount(1, rateDtos);
+        Assert.AreEqual("kotsyubynsky", rateDtos[0].UserNickname);
+        Assert.AreEqual(5, rateDtos[0].Rating);
+        Assert.AreEqual(RateStatus.Approved, rateDtos[0].Status);
+
+        var authorSub = new OnUserSubscription
+        {
+            SubscriptionId = subId,
+            SubscriberId = authorId,
+            SubscribedOnId = knownAuthorId,
+            NotificationSettings = NotificationSetting.Recommend,
+            SubscriptionDate = now,
+            Subscriber = new User { Id = authorId, Nickname = "fan_user" },
+            SubscribedOn = new User { Id = knownAuthorId, Nickname = "kotsyubynsky" }
+        };
+
+        var authorSubDto = authorSub.ToAuthorSubscriptionDto();
+        Assert.AreEqual("kotsyubynsky", authorSubDto.AuthorNickname);
+        Assert.AreEqual(NotificationSetting.Recommend, authorSubDto.NotificationSettings);
+
+        var followerDto = authorSub.ToFollowerDto();
+        Assert.AreEqual("fan_user", followerDto.SubscriberNickname);
+
+        var genreSub = new OnGenreSubscription
+        {
+            SubscriptionId = Guid.NewGuid(),
+            SubscriberId = authorId,
+            GenreId = genreId,
+            NotificationSettings = NotificationSetting.All,
+            SubscriptionDate = now,
+            Genre = new Genre { Id = genreId, Title = "Класика", ParentGenreId = null }
+        };
+
+        var genreSubDto = genreSub.ToGenreSubscriptionDto();
+        Assert.AreEqual("Класика", genreSubDto.GenreTitle);
+
+        var topBookDto = new TopBookByRootGenreRow
+        {
+            RootGenreId = genreId,
+            RootGenreTitle = "Класика",
+            Isbn = book.Isbn,
+            BookTitle = book.Title,
+            Language = "uk",
+            AverageRating = 4.9m,
+            RatingsCount = 12,
+            DenseRankInGenre = 1,
+            PositionInGenre = 1
+        }.ToDto();
+        Assert.AreEqual(4.9m, topBookDto.AverageRating);
+
+        var authorAnalyticsDto = new AuthorAnalyticsRow
+        {
+            AuthorId = knownAuthorId,
+            AuthorNickname = "kotsyubynsky",
+            PublishedBooksCount = 3,
+            TotalPages = 500,
+            ApprovedRatingsCount = 20,
+            AverageBookRating = 4.8m,
+            FollowersCount = 50,
+            AuthorRank = 1,
+            AuthorSegment = "Top"
+        }.ToDto();
+        Assert.AreEqual("Top", authorAnalyticsDto.AuthorSegment);
+
+        var monthlyDto = new MonthlyDynamicsRow
+        {
+            Month = "2026-12",
+            NewUsersCount = 10,
+            NewBooksCount = 4,
+            NewApprovedRatesCount = 25,
+            MonthlyAverageRating = 4.5m,
+            TotalMonthlyActivity = 39,
+            PreviousMonthActivity = 30,
+            ActivityDelta = 9,
+            CumulativeUsers = 100,
+            CumulativeBooks = 40
+        }.ToDto();
+        Assert.AreEqual(9, monthlyDto.ActivityDelta);
+
+        var matrixDto = new CatalogMatrixRow
+        {
+            SubscriptionLevel = "basic",
+            Language = "uk",
+            BooksCount = 15,
+            AveragePages = 220.5m,
+            MinPages = 100,
+            MaxPages = 450,
+            ShelfAdditionsCount = 33,
+            ApprovedRatingsCount = 19,
+            AverageRating = 4.4m,
+            CatalogSharePercent = 37.5m
+        }.ToDto();
+        Assert.AreEqual(37.5m, matrixDto.CatalogSharePercent);
+    }
+
+    [TestMethod]
+    public void PagedResult_TotalPages_ComputesExpectedValues()
+    {
+        var empty = new PagedResult<string>([], Page: 1, PageSize: 10, TotalCount: 0);
+        Assert.AreEqual(0, empty.TotalPages);
+
+        var exact = new PagedResult<string>(["a"], Page: 1, PageSize: 10, TotalCount: 20);
+        Assert.AreEqual(2, exact.TotalPages);
+
+        var remainder = new PagedResult<string>(["a"], Page: 1, PageSize: 10, TotalCount: 21);
+        Assert.AreEqual(3, remainder.TotalPages);
+
+        var singleItem = new PagedResult<string>(["a"], Page: 1, PageSize: 10, TotalCount: 1);
+        Assert.AreEqual(1, singleItem.TotalPages);
+
+        var nonPositivePageSize = new PagedResult<string>([], Page: 1, PageSize: 0, TotalCount: 25);
+        Assert.AreEqual(0, nonPositivePageSize.TotalPages);
+    }
 }
