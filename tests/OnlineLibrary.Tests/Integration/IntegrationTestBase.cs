@@ -221,4 +221,150 @@ public abstract class IntegrationTestBase
 
         return genre;
     }
+
+    protected static async Task<Book> SeedBookAsync(
+        AppDbContext dbContext,
+        string isbn,
+        string title,
+        IReadOnlyCollection<Guid> authorIds,
+        IReadOnlyCollection<Guid> genreIds,
+        BookStatus status = BookStatus.Published,
+        SubscriptionLevel subscriptionLevel = SubscriptionLevel.Guest,
+        BookLanguage language = BookLanguage.Uk,
+        int? pages = 300,
+        DateOnly? publicationDate = null,
+        string? description = null)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var resolvedPubDate = publicationDate ??
+            (status == BookStatus.Published ? DateOnly.FromDateTime(now.UtcDateTime) : null);
+
+        var book = new Book
+        {
+            Isbn = isbn,
+            Title = title,
+            Status = status,
+            SubscriptionLevel = subscriptionLevel,
+            CreatedAt = now,
+            UpdatedAt = now,
+            DeletedAt = null,
+            Version = 1
+        };
+
+        var metadata = new BookMetadata
+        {
+            BookIsbn = isbn,
+            Description = description,
+            PublicationDate = resolvedPubDate,
+            Pages = pages,
+            Language = language
+        };
+
+        dbContext.Books.Add(book);
+        dbContext.BookMetadata.Add(metadata);
+
+        foreach (var authorId in authorIds.Distinct())
+        {
+            dbContext.BookAuthors.Add(new BookAuthor
+            {
+                Id = Guid.NewGuid(),
+                UserId = authorId,
+                BookIsbn = isbn
+            });
+        }
+
+        foreach (var genreId in genreIds.Distinct())
+        {
+            dbContext.BookGenres.Add(new BookGenre
+            {
+                Id = Guid.NewGuid(),
+                BookIsbn = isbn,
+                GenreId = genreId
+            });
+        }
+
+        await dbContext.SaveChangesAsync();
+        return book;
+    }
+
+    private static async Task EnsureInitializedAsync()
+    {
+        if (_initialized)
+        {
+            return;
+        }
+
+        await InitLock.WaitAsync();
+        try
+        {
+            if (_initialized)
+            {
+                return;
+            }
+
+            var validatedConnectionString = ValidateTestDatabaseConnectionString(ConnectionString);
+            var migrationsPath = MigrationsPath;
+
+            DatabaseInitializer.Initialize(validatedConnectionString, migrationsPath, runSeed: false);
+
+            var dataSourceBuilder = new NpgsqlDataSourceBuilder(validatedConnectionString);
+            dataSourceBuilder.MapEnum<UserRole>("user_role");
+            dataSourceBuilder.MapEnum<SubscriptionPlan>("subscription_plan");
+            dataSourceBuilder.MapEnum<BookStatus>("book_status");
+            dataSourceBuilder.MapEnum<SubscriptionLevel>("subscription_level");
+            dataSourceBuilder.MapEnum<BookLanguage>("book_language");
+            dataSourceBuilder.MapEnum<NotificationSetting>("notification_setting");
+            dataSourceBuilder.MapEnum<RateType>("rate_type");
+            dataSourceBuilder.MapEnum<RateStatus>("rate_status");
+
+            _dataSource = dataSourceBuilder.Build();
+            _initialized = true;
+        }
+        finally
+        {
+            InitLock.Release();
+        }
+    }
+
+    private static string ValidateTestDatabaseConnectionString(string connectionString)
+    {
+        if (string.IsNullOrWhiteSpace(connectionString))
+        {
+            throw new InvalidOperationException("Рядок підключення до тестової БД не може бути порожнім.");
+        }
+
+        var builder = new NpgsqlConnectionStringBuilder(connectionString);
+        if (string.IsNullOrWhiteSpace(builder.Database) ||
+            !builder.Database.Contains("test", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(
+                $"Зупинено запуск інтеграційних тестів з міркувань безпеки: цільова БД '{builder.Database}' не містить 'test' у назві.");
+        }
+
+        return connectionString;
+    }
+
+    private static string ResolveMigrationsPath()
+    {
+        var outputMigrations = Path.Combine(AppContext.BaseDirectory, "migrations");
+        if (File.Exists(Path.Combine(outputMigrations, "001_initial_schema.sql")))
+        {
+            return outputMigrations;
+        }
+
+        var current = new DirectoryInfo(AppContext.BaseDirectory);
+        while (current is not null)
+        {
+            var candidate = Path.Combine(current.FullName, "migrations");
+            if (File.Exists(Path.Combine(candidate, "001_initial_schema.sql")))
+            {
+                return candidate;
+            }
+
+            current = current.Parent;
+        }
+
+        throw new InvalidOperationException(
+            $"Не вдалося знайти каталог міграцій із файлом '001_initial_schema.sql' відносно '{AppContext.BaseDirectory}'.");
+    }
 }
