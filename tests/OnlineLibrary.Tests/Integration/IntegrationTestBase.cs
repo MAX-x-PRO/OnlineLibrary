@@ -123,4 +123,102 @@ public abstract class IntegrationTestBase
 
     protected static IAnalyticsService CreateAnalyticsService(AppDbContext dbContext) =>
         new AnalyticsService(new AnalyticsRepository(dbContext));
+
+    protected static async Task TruncateDomainTablesAsync()
+    {
+        var validatedConnectionString = ValidateTestDatabaseConnectionString(ConnectionString);
+        await using var connection = new NpgsqlConnection(validatedConnectionString);
+        await connection.OpenAsync();
+
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            TRUNCATE TABLE
+                on_genre_subscription,
+                on_user_subscription,
+                book_genre,
+                book_on_shelf,
+                book_author,
+                rate,
+                shelf,
+                genre,
+                book_metadata,
+                book,
+                user_subscription,
+                user_profile,
+                users
+            RESTART IDENTITY CASCADE;
+            """;
+        await command.ExecuteNonQueryAsync();
+    }
+
+    protected static async Task<User> SeedUserAsync(
+        AppDbContext dbContext,
+        string nickname,
+        string email,
+        UserRole role = UserRole.User,
+        string? phone = null,
+        SubscriptionPlan plan = SubscriptionPlan.Basic,
+        int durationMonths = 1,
+        string password = "StrongPassword123!")
+    {
+        var now = DateTimeOffset.UtcNow;
+        var userId = Guid.NewGuid();
+        var hasher = CreatePasswordHasher();
+
+        var user = new User
+        {
+            Id = userId,
+            Nickname = nickname,
+            Email = email.Trim().ToLowerInvariant(),
+            PassHash = hasher.HashPassword(password),
+            Role = role,
+            CreatedAt = now,
+            UpdatedAt = now,
+            DeletedAt = null
+        };
+
+        var profile = new UserProfile
+        {
+            UserId = userId,
+            Phone = phone,
+            UpdatedAt = now
+        };
+
+        var subscription = new UserSubscription
+        {
+            UserId = userId,
+            Plan = plan,
+            SubscriptionDate = plan == SubscriptionPlan.Premium ? now : null,
+            NextPay = plan == SubscriptionPlan.Premium ? now.AddMonths(durationMonths) : null,
+            UpdatedAt = now,
+            Version = 1
+        };
+
+        dbContext.Users.Add(user);
+        dbContext.UserProfiles.Add(profile);
+        dbContext.UserSubscriptions.Add(subscription);
+        await dbContext.SaveChangesAsync();
+
+        return user;
+    }
+
+    protected static async Task<Genre> SeedGenreAsync(
+        AppDbContext dbContext,
+        string title,
+        Guid? parentGenreId = null,
+        string? description = null)
+    {
+        var genre = new Genre
+        {
+            Id = Guid.NewGuid(),
+            Title = title,
+            ParentGenreId = parentGenreId,
+            Description = description
+        };
+
+        dbContext.Genres.Add(genre);
+        await dbContext.SaveChangesAsync();
+
+        return genre;
+    }
 }
