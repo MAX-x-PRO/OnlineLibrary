@@ -129,4 +129,128 @@ public sealed class ShelvesRatesSubscriptionsIntegrationTests : IntegrationTestB
         Assert.IsEmpty(shelf2Details.Books);
         Assert.HasCount(1, await verifyDb.BooksOnShelves.IgnoreQueryFilters().Where(bs => bs.ShelfId == shelf2Id).ToListAsync());
     }
+
+    [TestMethod]
+    public async Task CreateRateAsync_CommentApprovedVsReviewPending_AndValidatesContent()
+    {
+        const string isbn = "978-966-20-0003-1";
+
+        await using var db = CreateDbContext();
+        var reader = await SeedUserAsync(db, "rate_reader", "rate.reader@example.ua");
+        var genre = await SeedGenreAsync(db, "Драма");
+        await SeedBookAsync(db, isbn, "Книга для відгуків", [reader.Id], [genre.Id], BookStatus.Published);
+
+        var rateService = CreateRateService(db);
+
+        await Assert.ThrowsExactlyAsync<DomainValidationException>(() =>
+            rateService.CreateAsync(new CreateRateRequest
+            {
+                ActorUserId = reader.Id,
+                BookIsbn = isbn,
+                Type = RateType.Comment,
+                Text = "   ",
+                Rating = null
+            }));
+
+        await Assert.ThrowsExactlyAsync<DomainValidationException>(() =>
+            rateService.CreateAsync(new CreateRateRequest
+            {
+                ActorUserId = reader.Id,
+                BookIsbn = isbn,
+                Type = RateType.Review,
+                Text = "Рецензія без оцінки",
+                Rating = null
+            }));
+
+        await Assert.ThrowsExactlyAsync<DomainValidationException>(() =>
+            rateService.CreateAsync(new CreateRateRequest
+            {
+                ActorUserId = reader.Id,
+                BookIsbn = isbn,
+                Type = RateType.Review,
+                Text = "   ",
+                Rating = 5
+            }));
+
+        var comment = await rateService.CreateAsync(new CreateRateRequest
+        {
+            ActorUserId = reader.Id,
+            BookIsbn = isbn,
+            Type = RateType.Comment,
+            Text = "Короткий коментар без оцінки",
+            Rating = null
+        });
+        Assert.AreEqual(RateStatus.Approved, comment.Status);
+        Assert.AreEqual(1, comment.Version);
+
+        var review = await rateService.CreateAsync(new CreateRateRequest
+        {
+            ActorUserId = reader.Id,
+            BookIsbn = isbn,
+            Type = RateType.Review,
+            Text = "Розгорнута рецензія на книгу",
+            Rating = 5
+        });
+        Assert.AreEqual(RateStatus.Pending, review.Status);
+        Assert.AreEqual(1, review.Version);
+    }
+
+    [TestMethod]
+    public async Task CreateRateAsync_SecondActiveReview_FailsWithUniqueIndex23505()
+    {
+        const string isbn = "978-966-20-0004-1";
+        Guid readerId;
+
+        await using (var db = CreateDbContext())
+        {
+            var reader = await SeedUserAsync(db, "uniq_reviewer", "uniq.rev@example.ua");
+            var genre = await SeedGenreAsync(db, "Містика");
+            await SeedBookAsync(db, isbn, "Книга для рецензій", [reader.Id], [genre.Id], BookStatus.Published);
+            readerId = reader.Id;
+
+            var rateService = CreateRateService(db);
+            await rateService.CreateAsync(new CreateRateRequest
+            {
+                ActorUserId = readerId,
+                BookIsbn = isbn,
+                Type = RateType.Review,
+                Text = "Перша активна рецензія",
+                Rating = 4
+            });
+        }
+
+        // 23505 bubbles up to GlobalExceptionHandler in runtime
+        DbUpdateException? thrown;
+        await using (var db = CreateDbContext())
+        {
+            var rateService = CreateRateService(db);
+            thrown = await Assert.ThrowsExactlyAsync<DbUpdateException>(() =>
+                rateService.CreateAsync(new CreateRateRequest
+                {
+                    ActorUserId = readerId,
+                    BookIsbn = isbn,
+                    Type = RateType.Review,
+                    Text = "Друга активна рецензія",
+                    Rating = 5
+                }));
+        }
+
+        Assert.IsNotNull(thrown);
+        var pgEx = thrown.InnerException as PostgresException;
+        Assert.IsNotNull(pgEx);
+        Assert.AreEqual(PostgresErrorCodes.UniqueViolation, pgEx.SqlState);
+        Assert.AreEqual("uq_rate_active_review", pgEx.ConstraintName);
+
+        await using var verifyDb = CreateDbContext();
+        var secondCommentService = CreateRateService(verifyDb);
+        var comment = await secondCommentService.CreateAsync(new CreateRateRequest
+        {
+            ActorUserId = readerId,
+            BookIsbn = isbn,
+            Type = RateType.Comment,
+            Text = "Коментар поруч із рецензією",
+            Rating = 4
+        });
+        Assert.AreEqual(RateStatus.Approved, comment.Status);
+    }
 }
