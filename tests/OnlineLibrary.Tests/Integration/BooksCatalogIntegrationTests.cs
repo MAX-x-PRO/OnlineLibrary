@@ -112,4 +112,145 @@ public sealed class BooksCatalogIntegrationTests : IntegrationTestBase
         Assert.AreEqual(1, await verifyDb.BookAuthors.IgnoreQueryFilters().CountAsync());
         Assert.AreEqual(1, await verifyDb.BookGenres.IgnoreQueryFilters().CountAsync());
     }
+
+    [TestMethod]
+    public async Task UpdateBookAsync_StaleExpectedVersion_ThrowsConflictException()
+    {
+        const string isbn = "978-966-10-0003-1";
+        Guid authorId;
+        Guid genreId;
+
+        await using (var db = CreateDbContext())
+        {
+            var author = await SeedUserAsync(db, "opt_author", "opt.author@example.ua");
+            var genre = await SeedGenreAsync(db, "Роман");
+            await SeedBookAsync(db, isbn, "Початкова назва", [author.Id], [genre.Id], BookStatus.Published);
+            authorId = author.Id;
+            genreId = genre.Id;
+        }
+
+        await using (var db = CreateDbContext())
+        {
+            var bookService = CreateBookService(db);
+            var updated = await bookService.UpdateAsync(isbn, new UpdateBookRequest
+            {
+                ActorUserId = authorId,
+                ExpectedVersion = 1,
+                Title = "Оновлена назва",
+                Status = BookStatus.Published,
+                SubscriptionLevel = SubscriptionLevel.Basic,
+                Pages = 350,
+                Language = BookLanguage.Uk,
+                AuthorIds = [authorId],
+                GenreIds = [genreId]
+            });
+
+            Assert.AreEqual(2, updated.Version);
+            Assert.AreEqual("Оновлена назва", updated.Title);
+        }
+
+        await using (var db = CreateDbContext())
+        {
+            var bookService = CreateBookService(db);
+            await Assert.ThrowsExactlyAsync<ConflictException>(() =>
+                bookService.UpdateAsync(isbn, new UpdateBookRequest
+                {
+                    ActorUserId = authorId,
+                    ExpectedVersion = 1,
+                    Title = "Застаріле оновлення",
+                    Status = BookStatus.Published,
+                    SubscriptionLevel = SubscriptionLevel.Premium,
+                    Pages = 360,
+                    Language = BookLanguage.En,
+                    AuthorIds = [authorId],
+                    GenreIds = [genreId]
+                }));
+        }
+
+        await using var verifyDb = CreateDbContext();
+        var persisted = await verifyDb.Books.AsNoTracking().SingleAsync(b => b.Isbn == isbn);
+        Assert.AreEqual(2, persisted.Version);
+        Assert.AreEqual("Оновлена назва", persisted.Title);
+    }
+
+    [TestMethod]
+    public async Task ChangeStatusAsync_ValidAndInvalidTransitions_SetsPublicationDateOnFirstPublish()
+    {
+        const string isbn = "978-966-10-0004-1";
+        Guid authorId;
+
+        await using (var db = CreateDbContext())
+        {
+            var author = await SeedUserAsync(db, "status_author", "status.author@example.ua");
+            var genre = await SeedGenreAsync(db, "Наукпоп");
+            await SeedBookAsync(
+                db,
+                isbn,
+                "Життєвий цикл книги",
+                [author.Id],
+                [genre.Id],
+                status: BookStatus.Draft,
+                publicationDate: null);
+            authorId = author.Id;
+        }
+
+        await using var serviceDb = CreateDbContext();
+        var bookService = CreateBookService(serviceDb);
+
+        await Assert.ThrowsExactlyAsync<ConflictException>(() =>
+            bookService.ChangeStatusAsync(isbn, new ChangeBookStatusRequest
+            {
+                ActorUserId = authorId,
+                ExpectedVersion = 1,
+                NewStatus = BookStatus.Archived
+            }));
+
+        var published = await bookService.ChangeStatusAsync(isbn, new ChangeBookStatusRequest
+        {
+            ActorUserId = authorId,
+            ExpectedVersion = 1,
+            NewStatus = BookStatus.Published
+        });
+
+        Assert.AreEqual(BookStatus.Published, published.Status);
+        Assert.AreEqual(2, published.Version);
+        Assert.AreEqual(DateOnly.FromDateTime(DateTime.UtcNow), published.Metadata.PublicationDate);
+        var originalPublicationDate = published.Metadata.PublicationDate;
+
+        await Assert.ThrowsExactlyAsync<ConflictException>(() =>
+            bookService.ChangeStatusAsync(isbn, new ChangeBookStatusRequest
+            {
+                ActorUserId = authorId,
+                ExpectedVersion = 2,
+                NewStatus = BookStatus.Draft
+            }));
+
+        var archived = await bookService.ChangeStatusAsync(isbn, new ChangeBookStatusRequest
+        {
+            ActorUserId = authorId,
+            ExpectedVersion = 2,
+            NewStatus = BookStatus.Archived
+        });
+        Assert.AreEqual(BookStatus.Archived, archived.Status);
+        Assert.AreEqual(3, archived.Version);
+        Assert.AreEqual(originalPublicationDate, archived.Metadata.PublicationDate);
+
+        await Assert.ThrowsExactlyAsync<ConflictException>(() =>
+            bookService.ChangeStatusAsync(isbn, new ChangeBookStatusRequest
+            {
+                ActorUserId = authorId,
+                ExpectedVersion = 3,
+                NewStatus = BookStatus.Draft
+            }));
+
+        var republished = await bookService.ChangeStatusAsync(isbn, new ChangeBookStatusRequest
+        {
+            ActorUserId = authorId,
+            ExpectedVersion = 3,
+            NewStatus = BookStatus.Published
+        });
+        Assert.AreEqual(BookStatus.Published, republished.Status);
+        Assert.AreEqual(4, republished.Version);
+        Assert.AreEqual(originalPublicationDate, republished.Metadata.PublicationDate);
+    }
 }
