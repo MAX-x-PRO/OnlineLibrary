@@ -253,4 +253,124 @@ public sealed class ShelvesRatesSubscriptionsIntegrationTests : IntegrationTestB
         });
         Assert.AreEqual(RateStatus.Approved, comment.Status);
     }
+
+    [TestMethod]
+    public async Task ModerateRateAsync_EnforcesRbacAndOptimisticLocking()
+    {
+        const string isbn = "978-966-20-0005-1";
+        Guid readerId;
+        Guid moderatorId;
+        Guid reviewId;
+
+        await using (var db = CreateDbContext())
+        {
+            var reader = await SeedUserAsync(db, "mod_test_reader", "mtr@example.ua", UserRole.User);
+            var moderator = await SeedUserAsync(db, "mod_test_mod", "mtm@example.ua", UserRole.Mod);
+            var genre = await SeedGenreAsync(db, "Біографія");
+            await SeedBookAsync(db, isbn, "Біографічна книга", [reader.Id], [genre.Id], BookStatus.Published);
+
+            var rateService = CreateRateService(db);
+            var review = await rateService.CreateAsync(new CreateRateRequest
+            {
+                ActorUserId = reader.Id,
+                BookIsbn = isbn,
+                Type = RateType.Review,
+                Text = "Рецензія на модерацію",
+                Rating = 5
+            });
+
+            readerId = reader.Id;
+            moderatorId = moderator.Id;
+            reviewId = review.Id;
+        }
+
+        await using (var db = CreateDbContext())
+        {
+            var rateService = CreateRateService(db);
+
+            await Assert.ThrowsExactlyAsync<ForbiddenException>(() =>
+                rateService.ModerateAsync(reviewId, new ModerateRateRequest
+                {
+                    ModeratorUserId = readerId,
+                    ExpectedVersion = 1,
+                    NewStatus = RateStatus.Approved
+                }));
+
+            var approved = await rateService.ModerateAsync(reviewId, new ModerateRateRequest
+            {
+                ModeratorUserId = moderatorId,
+                ExpectedVersion = 1,
+                NewStatus = RateStatus.Approved
+            });
+            Assert.AreEqual(RateStatus.Approved, approved.Status);
+            Assert.AreEqual(2, approved.Version);
+
+            await Assert.ThrowsExactlyAsync<ConflictException>(() =>
+                rateService.ModerateAsync(reviewId, new ModerateRateRequest
+                {
+                    ModeratorUserId = moderatorId,
+                    ExpectedVersion = 1,
+                    NewStatus = RateStatus.Rejected
+                }));
+        }
+
+        await using var verifyDb = CreateDbContext();
+        var persisted = await verifyDb.Rates.AsNoTracking().SingleAsync(r => r.Id == reviewId);
+        Assert.AreEqual(RateStatus.Approved, persisted.Status);
+        Assert.AreEqual(2, persisted.Version);
+    }
+
+    [TestMethod]
+    public async Task SoftDeleteReview_FreesPartialUniqueIndexForNewActiveReview()
+    {
+        const string isbn = "978-966-20-0006-1";
+        Guid readerId;
+        Guid firstReviewId;
+
+        await using (var db = CreateDbContext())
+        {
+            var reader = await SeedUserAsync(db, "re_reviewer", "re.rev@example.ua");
+            var genre = await SeedGenreAsync(db, "Есеїстика");
+            await SeedBookAsync(db, isbn, "Збірка есеїв", [reader.Id], [genre.Id], BookStatus.Published);
+            readerId = reader.Id;
+
+            var rateService = CreateRateService(db);
+            var first = await rateService.CreateAsync(new CreateRateRequest
+            {
+                ActorUserId = readerId,
+                BookIsbn = isbn,
+                Type = RateType.Review,
+                Text = "Перша версія рецензії",
+                Rating = 3
+            });
+            firstReviewId = first.Id;
+        }
+
+        await using (var db = CreateDbContext())
+        {
+            var rateService = CreateRateService(db);
+            await rateService.SoftDeleteAsync(firstReviewId, readerId);
+
+            var second = await rateService.CreateAsync(new CreateRateRequest
+            {
+                ActorUserId = readerId,
+                BookIsbn = isbn,
+                Type = RateType.Review,
+                Text = "Нова рецензія після видалення старої",
+                Rating = 5
+            });
+            Assert.AreNotEqual(firstReviewId, second.Id);
+            Assert.AreEqual(RateStatus.Pending, second.Status);
+        }
+
+        await using var verifyDb = CreateDbContext();
+        var allReviews = await verifyDb.Rates
+            .IgnoreQueryFilters()
+            .Where(r => r.UserId == readerId && r.BookIsbn == isbn && r.Type == RateType.Review)
+            .ToListAsync();
+
+        Assert.HasCount(2, allReviews);
+        Assert.AreEqual(1, allReviews.Count(r => r.DeletedAt != null));
+        Assert.AreEqual(1, allReviews.Count(r => r.DeletedAt == null));
+    }
 }
