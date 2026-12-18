@@ -253,4 +253,157 @@ public sealed class BooksCatalogIntegrationTests : IntegrationTestBase
         Assert.AreEqual(4, republished.Version);
         Assert.AreEqual(originalPublicationDate, republished.Metadata.PublicationDate);
     }
+
+    [TestMethod]
+    public async Task DeleteAsync_HybridPolicy_HardDeletesDraftAndSoftDeletesPublished()
+    {
+        const string draftIsbn = "978-966-10-0005-1";
+        const string publishedIsbn = "978-966-10-0005-2";
+        Guid authorId;
+
+        await using (var db = CreateDbContext())
+        {
+            var author = await SeedUserAsync(db, "del_author", "del.author@example.ua");
+            var genre = await SeedGenreAsync(db, "Трилер");
+            await SeedBookAsync(db, draftIsbn, "Чернетка для видалення", [author.Id], [genre.Id], BookStatus.Draft);
+            await SeedBookAsync(db, publishedIsbn, "Опублікована для видалення", [author.Id], [genre.Id], BookStatus.Published);
+            authorId = author.Id;
+        }
+
+        await using (var db = CreateDbContext())
+        {
+            var bookService = CreateBookService(db);
+            await bookService.DeleteAsync(draftIsbn, authorId);
+            await bookService.DeleteAsync(publishedIsbn, authorId);
+        }
+
+        await using var verifyDb = CreateDbContext();
+        Assert.IsNull(await verifyDb.Books.IgnoreQueryFilters().FirstOrDefaultAsync(b => b.Isbn == draftIsbn));
+        Assert.IsNull(await verifyDb.BookMetadata.IgnoreQueryFilters().FirstOrDefaultAsync(m => m.BookIsbn == draftIsbn));
+        Assert.IsEmpty(await verifyDb.BookAuthors.IgnoreQueryFilters().Where(ba => ba.BookIsbn == draftIsbn).ToListAsync());
+        Assert.IsEmpty(await verifyDb.BookGenres.IgnoreQueryFilters().Where(bg => bg.BookIsbn == draftIsbn).ToListAsync());
+
+        Assert.IsNull(await verifyDb.Books.FirstOrDefaultAsync(b => b.Isbn == publishedIsbn));
+        var readService = CreateBookService(verifyDb);
+        await Assert.ThrowsExactlyAsync<NotFoundException>(() => readService.GetByIsbnAsync(publishedIsbn));
+
+        var softDeleted = await verifyDb.Books.IgnoreQueryFilters().SingleAsync(b => b.Isbn == publishedIsbn);
+        Assert.IsNotNull(softDeleted.DeletedAt);
+        Assert.IsNotNull(await verifyDb.BookMetadata.IgnoreQueryFilters().FirstOrDefaultAsync(m => m.BookIsbn == publishedIsbn));
+        Assert.HasCount(1, await verifyDb.BookAuthors.IgnoreQueryFilters().Where(ba => ba.BookIsbn == publishedIsbn).ToListAsync());
+    }
+
+    [TestMethod]
+    public async Task GetByIsbnAndCatalog_SoftDeletedCoAuthor_PreservesHistoricalAuthorship()
+    {
+        const string isbn = "978-966-10-0006-1";
+        Guid coAuthorId;
+
+        await using (var db = CreateDbContext())
+        {
+            var author1 = await SeedUserAsync(db, "active_coauthor", "active.co@example.ua");
+            var author2 = await SeedUserAsync(db, "departed_coauthor", "departed.co@example.ua");
+            var genre = await SeedGenreAsync(db, "Історія");
+
+            await SeedBookAsync(db, isbn, "Книга двох авторів", [author1.Id, author2.Id], [genre.Id], BookStatus.Published);
+            coAuthorId = author2.Id;
+        }
+
+        await using (var db = CreateDbContext())
+        {
+            var userService = CreateUserService(db);
+            await userService.SoftDeleteAsync(coAuthorId, coAuthorId);
+        }
+
+        await using var verifyDb = CreateDbContext();
+        var bookService = CreateBookService(verifyDb);
+
+        var details = await bookService.GetByIsbnAsync(isbn);
+        Assert.HasCount(2, details.Authors);
+        Assert.IsTrue(details.Authors.Any(a => a.UserId == coAuthorId && a.Nickname == "departed_coauthor"));
+        Assert.IsTrue(details.Authors.Any(a => a.Nickname == "active_coauthor"));
+
+        var catalog = await bookService.GetCatalogAsync(new BookCatalogQuery { Search = "двох авторів" });
+        Assert.AreEqual(1, catalog.TotalCount);
+        Assert.HasCount(2, catalog.Items[0].Authors);
+        Assert.IsTrue(catalog.Items[0].Authors.Any(a => a.Nickname == "departed_coauthor"));
+    }
+
+    [TestMethod]
+    public async Task GetCatalogAsync_ILikeSearch_SubgenreFiltering_SortingAndPagination()
+    {
+        Guid rootFictionId;
+
+        await using (var db = CreateDbContext())
+        {
+            var author = await SeedUserAsync(db, "catalog_author", "catalog@example.ua");
+            var rootFiction = await SeedGenreAsync(db, "Фантастика");
+            var sciFi = await SeedGenreAsync(db, "Наукова фантастика", rootFiction.Id);
+            var cyberpunk = await SeedGenreAsync(db, "Кіберпанк", sciFi.Id);
+            var history = await SeedGenreAsync(db, "Історія");
+
+            rootFictionId = rootFiction.Id;
+
+            await SeedBookAsync(db, "978-966-10-0007-1", "Кібер світанок", [author.Id], [cyberpunk.Id], pages: 500);
+            await SeedBookAsync(db, "978-966-10-0007-2", "КІБЕР мережа", [author.Id], [sciFi.Id], pages: 300);
+            await SeedBookAsync(db, "978-966-10-0007-3", "Орбіта мовчання", [author.Id], [rootFiction.Id], pages: 400);
+            await SeedBookAsync(db, "978-966-10-0007-4", "Кібер архів", [author.Id], [history.Id], pages: 200);
+        }
+
+        await using var verifyDb = CreateDbContext();
+        var bookService = CreateBookService(verifyDb);
+
+        var searchResult = await bookService.GetCatalogAsync(new BookCatalogQuery
+        {
+            Search = "кібер"
+        });
+        Assert.AreEqual(3, searchResult.TotalCount);
+
+        var withSubgenres = await bookService.GetCatalogAsync(new BookCatalogQuery
+        {
+            GenreId = rootFictionId,
+            IncludeSubgenres = true,
+            SortBy = "pages",
+            SortDirection = "asc",
+            Page = 1,
+            PageSize = 2
+        });
+        Assert.AreEqual(3, withSubgenres.TotalCount);
+        Assert.AreEqual(2, withSubgenres.TotalPages);
+        Assert.HasCount(2, withSubgenres.Items);
+        Assert.AreEqual("978-966-10-0007-2", withSubgenres.Items[0].Isbn);
+        Assert.AreEqual("978-966-10-0007-3", withSubgenres.Items[1].Isbn);
+
+        var secondPage = await bookService.GetCatalogAsync(new BookCatalogQuery
+        {
+            GenreId = rootFictionId,
+            IncludeSubgenres = true,
+            SortBy = "pages",
+            SortDirection = "asc",
+            Page = 2,
+            PageSize = 2
+        });
+        Assert.HasCount(1, secondPage.Items);
+        Assert.AreEqual("978-966-10-0007-1", secondPage.Items[0].Isbn);
+
+        var directOnly = await bookService.GetCatalogAsync(new BookCatalogQuery
+        {
+            GenreId = rootFictionId,
+            IncludeSubgenres = false
+        });
+        Assert.AreEqual(1, directOnly.TotalCount);
+        Assert.AreEqual("978-966-10-0007-3", directOnly.Items[0].Isbn);
+
+        var combined = await bookService.GetCatalogAsync(new BookCatalogQuery
+        {
+            Search = "кібер",
+            GenreId = rootFictionId,
+            IncludeSubgenres = true,
+            SortBy = "pages",
+            SortDirection = "desc"
+        });
+        Assert.AreEqual(2, combined.TotalCount);
+        Assert.AreEqual("978-966-10-0007-1", combined.Items[0].Isbn);
+        Assert.AreEqual("978-966-10-0007-2", combined.Items[1].Isbn);
+    }
 }
