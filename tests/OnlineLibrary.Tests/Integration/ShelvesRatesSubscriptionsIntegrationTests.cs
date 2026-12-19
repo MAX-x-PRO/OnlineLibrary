@@ -482,4 +482,106 @@ public sealed class ShelvesRatesSubscriptionsIntegrationTests : IntegrationTestB
             new int?[] { 3, 5, null },
             ascResult.Items.Select(r => r.Rating).ToArray());
     }
+
+    [TestMethod]
+    public async Task SubscriptionsLifecycle_AuthorAndGenre_SelfSubscribe_Notifications_Paging_Unsubscribe()
+    {
+        await using var db = CreateDbContext();
+        var sub1 = await SeedUserAsync(db, "sub_one", "sub1@example.ua");
+        var sub2 = await SeedUserAsync(db, "sub_two", "sub2@example.ua");
+        var sub3 = await SeedUserAsync(db, "sub_three", "sub3@example.ua");
+        var author = await SeedUserAsync(db, "popular_author", "pop@example.ua");
+        var rootGenre = await SeedGenreAsync(db, "Технічна");
+        var childGenre = await SeedGenreAsync(db, "Бази даних", rootGenre.Id);
+
+        var subscriptionService = CreateSubscriptionService(db);
+
+        await Assert.ThrowsExactlyAsync<DomainValidationException>(() =>
+            subscriptionService.SubscribeToAuthorAsync(new CreateAuthorSubscriptionRequest
+            {
+                ActorUserId = sub1.Id,
+                SubscriberId = sub1.Id,
+                SubscribedOnId = sub1.Id,
+                NotificationSettings = NotificationSetting.All
+            }));
+
+        var authorSub1 = await subscriptionService.SubscribeToAuthorAsync(new CreateAuthorSubscriptionRequest
+        {
+            ActorUserId = sub1.Id,
+            SubscriberId = sub1.Id,
+            SubscribedOnId = author.Id,
+            NotificationSettings = NotificationSetting.All
+        });
+
+        await subscriptionService.SubscribeToAuthorAsync(new CreateAuthorSubscriptionRequest
+        {
+            ActorUserId = sub2.Id,
+            SubscriberId = sub2.Id,
+            SubscribedOnId = author.Id,
+            NotificationSettings = NotificationSetting.All
+        });
+
+        await subscriptionService.SubscribeToAuthorAsync(new CreateAuthorSubscriptionRequest
+        {
+            ActorUserId = sub3.Id,
+            SubscriberId = sub3.Id,
+            SubscribedOnId = author.Id,
+            NotificationSettings = NotificationSetting.Nothing
+        });
+
+        var genreSub1 = await subscriptionService.SubscribeToGenreAsync(new CreateGenreSubscriptionRequest
+        {
+            ActorUserId = sub1.Id,
+            SubscriberId = sub1.Id,
+            GenreId = childGenre.Id,
+            NotificationSettings = NotificationSetting.All
+        });
+
+        var updatedAuthorSub = await subscriptionService.UpdateAuthorSubscriptionNotificationsAsync(
+            authorSub1.SubscriptionId,
+            new UpdateSubscriptionNotificationsRequest
+            {
+                ActorUserId = sub1.Id,
+                NotificationSettings = NotificationSetting.Recommend
+            });
+        Assert.AreEqual(NotificationSetting.Recommend, updatedAuthorSub.NotificationSettings);
+
+        var updatedGenreSub = await subscriptionService.UpdateGenreSubscriptionNotificationsAsync(
+            genreSub1.SubscriptionId,
+            new UpdateSubscriptionNotificationsRequest
+            {
+                ActorUserId = sub1.Id,
+                NotificationSettings = NotificationSetting.Recommend
+            });
+        Assert.AreEqual(NotificationSetting.Recommend, updatedGenreSub.NotificationSettings);
+
+        var recommendOverview = await subscriptionService.GetUserSubscriptionsAsync(sub1.Id, NotificationSetting.Recommend);
+        Assert.HasCount(1, recommendOverview.Authors);
+        Assert.AreEqual("popular_author", recommendOverview.Authors[0].AuthorNickname);
+        Assert.HasCount(1, recommendOverview.Genres);
+        Assert.AreEqual("Бази даних", recommendOverview.Genres[0].GenreTitle);
+        Assert.AreEqual(rootGenre.Id, recommendOverview.Genres[0].ParentGenreId);
+
+        var allOverview = await subscriptionService.GetUserSubscriptionsAsync(sub1.Id, NotificationSetting.All);
+        Assert.IsEmpty(allOverview.Authors);
+        Assert.IsEmpty(allOverview.Genres);
+
+        var followersPage1 = await subscriptionService.GetAuthorFollowersAsync(author.Id, page: 1, pageSize: 2);
+        Assert.AreEqual(3, followersPage1.TotalCount);
+        Assert.AreEqual(2, followersPage1.TotalPages);
+        Assert.HasCount(2, followersPage1.Items);
+
+        var followersPage2 = await subscriptionService.GetAuthorFollowersAsync(author.Id, page: 2, pageSize: 2);
+        Assert.HasCount(1, followersPage2.Items);
+
+        await subscriptionService.UnsubscribeFromAuthorAsync(authorSub1.SubscriptionId, sub1.Id);
+        await subscriptionService.UnsubscribeFromGenreAsync(genreSub1.SubscriptionId, sub1.Id);
+
+        var afterUnsubscribe = await subscriptionService.GetUserSubscriptionsAsync(sub1.Id, notificationSetting: null);
+        Assert.IsEmpty(afterUnsubscribe.Authors);
+        Assert.IsEmpty(afterUnsubscribe.Genres);
+
+        var remainingFollowers = await subscriptionService.GetAuthorFollowersAsync(author.Id, page: 1, pageSize: 10);
+        Assert.AreEqual(2, remainingFollowers.TotalCount);
+    }
 }
