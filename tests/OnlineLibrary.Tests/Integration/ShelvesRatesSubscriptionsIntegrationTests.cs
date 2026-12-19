@@ -373,4 +373,113 @@ public sealed class ShelvesRatesSubscriptionsIntegrationTests : IntegrationTestB
         Assert.AreEqual(1, allReviews.Count(r => r.DeletedAt != null));
         Assert.AreEqual(1, allReviews.Count(r => r.DeletedAt == null));
     }
+
+    [TestMethod]
+    public async Task GetApprovedByBookAsync_FiltersPublicFeed_AndSortsRatingNullsLast()
+    {
+        const string isbn = "978-966-20-0007-1";
+
+        await using (var db = CreateDbContext())
+        {
+            var u1 = await SeedUserAsync(db, "feed_user1", "fu1@example.ua");
+            var u2 = await SeedUserAsync(db, "feed_user2", "fu2@example.ua");
+            var u3 = await SeedUserAsync(db, "feed_user3", "fu3@example.ua");
+            var u4 = await SeedUserAsync(db, "feed_user4", "fu4@example.ua");
+            var mod = await SeedUserAsync(db, "feed_mod", "fmod@example.ua", UserRole.Mod);
+            var genre = await SeedGenreAsync(db, "Поезія");
+            await SeedBookAsync(db, isbn, "Збірка поезій", [u1.Id], [genre.Id], BookStatus.Published);
+
+            var rateService = CreateRateService(db);
+
+            await rateService.CreateAsync(new CreateRateRequest
+            {
+                ActorUserId = u1.Id,
+                BookIsbn = isbn,
+                Type = RateType.Comment,
+                Text = "Коментар без оцінки",
+                Rating = null
+            });
+
+            await rateService.CreateAsync(new CreateRateRequest
+            {
+                ActorUserId = u2.Id,
+                BookIsbn = isbn,
+                Type = RateType.Comment,
+                Text = "Коментар з оцінкою 3",
+                Rating = 3
+            });
+
+            var r5 = await rateService.CreateAsync(new CreateRateRequest
+            {
+                ActorUserId = u1.Id,
+                BookIsbn = isbn,
+                Type = RateType.Review,
+                Text = "Чудова книга!",
+                Rating = 5
+            });
+            await rateService.ModerateAsync(r5.Id, new ModerateRateRequest
+            {
+                ModeratorUserId = mod.Id,
+                ExpectedVersion = 1,
+                NewStatus = RateStatus.Approved
+            });
+
+            await rateService.CreateAsync(new CreateRateRequest
+            {
+                ActorUserId = u3.Id,
+                BookIsbn = isbn,
+                Type = RateType.Review,
+                Text = "Очікує модерації",
+                Rating = 4
+            });
+
+            var rejected = await rateService.CreateAsync(new CreateRateRequest
+            {
+                ActorUserId = u4.Id,
+                BookIsbn = isbn,
+                Type = RateType.Review,
+                Text = "Відхилено",
+                Rating = 2
+            });
+            await rateService.ModerateAsync(rejected.Id, new ModerateRateRequest
+            {
+                ModeratorUserId = mod.Id,
+                ExpectedVersion = 1,
+                NewStatus = RateStatus.Rejected
+            });
+
+            var deleted = await rateService.CreateAsync(new CreateRateRequest
+            {
+                ActorUserId = u4.Id,
+                BookIsbn = isbn,
+                Type = RateType.Comment,
+                Text = "Буде видалено",
+                Rating = 1
+            });
+            await rateService.SoftDeleteAsync(deleted.Id, u4.Id);
+        }
+
+        await using var verifyDb = CreateDbContext();
+        var readService = CreateRateService(verifyDb);
+
+        var descResult = await readService.GetApprovedByBookAsync(isbn, new BookRatesQuery
+        {
+            SortBy = "rating",
+            SortDirection = "desc"
+        });
+        Assert.AreEqual(3, descResult.TotalCount);
+        CollectionAssert.AreEqual(
+            new int?[] { 5, 3, null },
+            descResult.Items.Select(r => r.Rating).ToArray());
+
+        var ascResult = await readService.GetApprovedByBookAsync(isbn, new BookRatesQuery
+        {
+            SortBy = "rating",
+            SortDirection = "asc"
+        });
+        Assert.AreEqual(3, ascResult.TotalCount);
+        CollectionAssert.AreEqual(
+            new int?[] { 3, 5, null },
+            ascResult.Items.Select(r => r.Rating).ToArray());
+    }
 }
