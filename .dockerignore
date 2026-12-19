@@ -1,0 +1,12 @@
+**/.git
+**/.vs
+**/.idea
+**/bin
+**/obj
+**/TestResults
+tests/
+docs/
+*.md
+.gitignore
+.gitattributes
+docker-compose.yml
