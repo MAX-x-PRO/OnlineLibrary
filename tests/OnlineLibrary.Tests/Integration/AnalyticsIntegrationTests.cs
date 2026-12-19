@@ -147,4 +147,110 @@ public sealed class AnalyticsIntegrationTests : IntegrationTestBase
         AssertMonthlyRow(subRows[1], "2026-11", 1, 1, 2, 5.00m, 4, 5, -1, 7, 8);
         AssertMonthlyRow(subRows[2], "2026-12", 1, 2, 1, null, 4, 4, 0, 8, 10);
     }
+
+    [TestMethod]
+    public async Task GetCatalogMatrixAsync_SeedData_MatchesDocsQueriesAndSumsToHundredPercent()
+    {
+        DatabaseInitializer.Initialize(ConnectionString, MigrationsPath, runSeed: true);
+
+        await using var db = CreateDbContext();
+        var analyticsService = CreateAnalyticsService(db);
+
+        var rows = await analyticsService.GetCatalogMatrixAsync(new CatalogMatrixQuery
+        {
+            IncludeDrafts = false
+        });
+
+        Assert.HasCount(4, rows);
+
+        AssertMatrixRow(rows[0], "guest", "uk", 2, 280.0m, 240, 320, 2, 3, 4.33m, 25.00m);
+        AssertMatrixRow(rows[1], "basic", "uk", 3, 355.3m, 288, 410, 4, 4, 4.75m, 37.50m);
+        AssertMatrixRow(rows[2], "premium", "en", 2, 484.0m, 456, 512, 3, 2, 4.50m, 25.00m);
+        AssertMatrixRow(rows[3], "premium", "zh", 1, 392.0m, 392, 392, 1, 1, 5.00m, 12.50m);
+
+        Assert.AreEqual(100.00m, rows.Sum(r => r.CatalogSharePercent));
+    }
+
+    [TestMethod]
+    public async Task AnalyticsQueries_InvalidParameters_ThrowDomainValidationException()
+    {
+        await using var db = CreateDbContext();
+        var analyticsService = CreateAnalyticsService(db);
+
+        await Assert.ThrowsExactlyAsync<DomainValidationException>(() =>
+            analyticsService.GetTopBooksByRootGenreAsync(new TopBooksByRootGenreQuery { TopN = 0, MinRatings = 1 }));
+
+        await Assert.ThrowsExactlyAsync<DomainValidationException>(() =>
+            analyticsService.GetTopBooksByRootGenreAsync(new TopBooksByRootGenreQuery { TopN = 21, MinRatings = 1 }));
+
+        await Assert.ThrowsExactlyAsync<DomainValidationException>(() =>
+            analyticsService.GetTopBooksByRootGenreAsync(new TopBooksByRootGenreQuery { TopN = 3, MinRatings = 0 }));
+
+        await Assert.ThrowsExactlyAsync<DomainValidationException>(() =>
+            analyticsService.GetAuthorAnalyticsAsync(new AuthorAnalyticsQuery { MinPublishedBooks = -1 }));
+
+        await Assert.ThrowsExactlyAsync<DomainValidationException>(() =>
+            analyticsService.GetMonthlyDynamicsAsync(new MonthlyDynamicsQuery
+            {
+                FromMonth = new DateOnly(2026, 12, 1),
+                ToMonth = new DateOnly(2026, 7, 1)
+            }));
+
+        await Assert.ThrowsExactlyAsync<DomainValidationException>(() =>
+            analyticsService.GetMonthlyDynamicsAsync(new MonthlyDynamicsQuery
+            {
+                FromMonth = new DateOnly(2020, 1, 1),
+                ToMonth = new DateOnly(2026, 1, 1)
+            }));
+    }
+
+    private static void AssertMonthlyRow(
+        MonthlyDynamicsDto actual,
+        string month,
+        int newUsers,
+        int newBooks,
+        int newApprovedRates,
+        decimal? avgRating,
+        int totalActivity,
+        int? previousActivity,
+        int? activityDelta,
+        int cumulativeUsers,
+        int cumulativeBooks)
+    {
+        Assert.AreEqual(month, actual.Month);
+        Assert.AreEqual(newUsers, actual.NewUsersCount);
+        Assert.AreEqual(newBooks, actual.NewBooksCount);
+        Assert.AreEqual(newApprovedRates, actual.NewApprovedRatesCount);
+        Assert.AreEqual(avgRating, actual.MonthlyAverageRating);
+        Assert.AreEqual(totalActivity, actual.TotalMonthlyActivity);
+        Assert.AreEqual(previousActivity, actual.PreviousMonthActivity);
+        Assert.AreEqual(activityDelta, actual.ActivityDelta);
+        Assert.AreEqual(cumulativeUsers, actual.CumulativeUsers);
+        Assert.AreEqual(cumulativeBooks, actual.CumulativeBooks);
+    }
+
+    private static void AssertMatrixRow(
+        CatalogMatrixDto actual,
+        string subscriptionLevel,
+        string language,
+        int booksCount,
+        decimal? avgPages,
+        int? minPages,
+        int? maxPages,
+        int shelfAdditions,
+        int approvedRatings,
+        decimal? avgRating,
+        decimal sharePercent)
+    {
+        Assert.AreEqual(subscriptionLevel, actual.SubscriptionLevel);
+        Assert.AreEqual(language, actual.Language);
+        Assert.AreEqual(booksCount, actual.BooksCount);
+        Assert.AreEqual(avgPages, actual.AveragePages);
+        Assert.AreEqual(minPages, actual.MinPages);
+        Assert.AreEqual(maxPages, actual.MaxPages);
+        Assert.AreEqual(shelfAdditions, actual.ShelfAdditionsCount);
+        Assert.AreEqual(approvedRatings, actual.ApprovedRatingsCount);
+        Assert.AreEqual(avgRating, actual.AverageRating);
+        Assert.AreEqual(sharePercent, actual.CatalogSharePercent);
+    }
 }
