@@ -224,3 +224,98 @@ OnlineLibrary/
 > Значення enum у JSON серіалізуються в форматі `snake_case_lower` (наприклад: `admin`, `mod`, `basic`, `premium`, `draft`, `published`, `archived`, `uk`, `en`, `zh`, `recommend`). Ідентифікація виконавця реалізована за `ADR-0009` через `actorUserId` / `moderatorUserId` без JWT.
 
 ---
+
+## Приклади використання API (`curl`)
+
+Наведені приклади використовують детерміновані `UUID` та `ISBN` із `migrations/seed.sql` (базовий URL: `http://localhost:8080`).
+
+### 1. Перевірка стану та дерева жанрів
+```bash
+curl http://localhost:8080/health
+curl http://localhost:8080/api/genres/tree
+```
+
+### 2. Пошук у каталозі книг з фільтрами та пагінацією
+```bash
+curl "http://localhost:8080/api/books?search=PostgreSQL&includeSubgenres=true&sortBy=createdAt&sortDirection=desc&page=1&pageSize=10"
+```
+
+### 3. Реєстрація користувача (транзакція: `users` + `user_profile` + `user_subscription`)
+```bash
+curl -X POST http://localhost:8080/api/users/register \
+  -H "Content-Type: application/json" \
+  -d '{
+    "nickname": "reader_demo",
+    "email": "reader.demo@onlinelibrary.ua",
+    "password": "StrongPassword123!",
+    "name": "Олександр",
+    "surname": "Петренко",
+    "phone": "+380509998877",
+    "plan": "premium",
+    "durationMonths": 3
+  }'
+```
+
+### 4. Продовження підписки (`SELECT ... FOR UPDATE`)
+```bash
+curl -X PUT http://localhost:8080/api/users/10000000-0000-0000-0000-000000000006/subscription \
+  -H "Content-Type: application/json" \
+  -d '{
+    "actorUserId": "10000000-0000-0000-0000-000000000006",
+    "plan": "premium",
+    "durationMonths": 1
+  }'
+```
+
+### 5. Створення книги зі співавторами й жанрами (транзакція)
+```bash
+curl -X POST http://localhost:8080/api/books \
+  -H "Content-Type: application/json" \
+  -d '{
+    "actorUserId": "10000000-0000-0000-0000-000000000003",
+    "isbn": "978-966-99-0001-1",
+    "title": "Практична архітектура PostgreSQL",
+    "status": "draft",
+    "subscriptionLevel": "basic",
+    "description": "Посібник із транзакцій та індексування.",
+    "pages": 340,
+    "language": "uk",
+    "authorIds": [
+      "10000000-0000-0000-0000-000000000003",
+      "10000000-0000-0000-0000-000000000005"
+    ],
+    "genreIds": [
+      "20000000-0000-0000-0000-000000000009"
+    ]
+  }'
+```
+
+### 6. Створення рецензії та перегляд аналітики
+```bash
+curl -X POST http://localhost:8080/api/rates \
+  -H "Content-Type: application/json" \
+  -d '{
+    "actorUserId": "10000000-0000-0000-0000-000000000008",
+    "bookIsbn": "978-966-01-0001-1",
+    "type": "review",
+    "text": "Захопливий сюжет та продумана технічна база.",
+    "rating": 5
+  }'
+
+curl "http://localhost:8080/api/analytics/top-books-by-root-genre?topN=3&minRatings=1"
+curl "http://localhost:8080/api/analytics/authors?minPublishedBooks=1"
+curl "http://localhost:8080/api/analytics/monthly-dynamics?fromMonth=2026-07-01&toMonth=2026-12-01"
+curl "http://localhost:8080/api/analytics/catalog-matrix?includeDrafts=false"
+```
+
+---
+
+## Моделі обробки помилок (`ProblemDetails`)
+
+| Ситуація / код PostgreSQL | HTTP-статус |
+|---|---|
+| Помилки `DataAnnotations`, бізнес-валідації, `FK` (`23503`) або `CHECK` (`23514`) | `400 Bad Request` |
+| Недостатня роль користувача (`mod` / `admin`) або чужий ресурс | `403 Forbidden` |
+| Сутність не знайдена або позначена `deleted_at IS NOT NULL` | `404 Not Found` |
+| Дублікат `UNIQUE` (`23505`, зокрема `uq_rate_active_review`), конфлікт `version`, недійсний перехід стану | `409 Conflict` |
+| Непередбачена помилка сервера (деталі приховуються поза `Development`) | `500 Internal Server Error` |
