@@ -117,3 +117,110 @@ dotnet test --filter "FullyQualifiedName~AnalyticsIntegrationTests"
 ```
 
 ---
+
+## Структура проєкту
+
+```text
+OnlineLibrary/
+├── Dockerfile                  # Multi-stage образ .NET 10 для API
+├── .dockerignore               # Виключення зайвих файлів із контексту збірки
+├── docker-compose.yml          # Сервіси postgres (5432), postgres-test (5433), api (8080)
+├── OnlineLibrary.slnx          # Рішення .NET
+├── README.md                   # Основна документація проєкту
+├── docs/
+│   ├── schema.md               # ER-діаграма, опис 13 таблиць (BCNF), обмежень та індексів
+│   ├── architecture.md         # Архітектура, шари, транзакції, блокування й матриця сценаріїв
+│   ├── queries.md              # 4 складні аналітичні SQL-запити з поясненнями та реальним виводом
+│   ├── ERD.mmd                 # Джерело Mermaid ER-діаграми
+│   └── adr/
+│       ├── README.md           # Реєстр прийнятих архітектурних рішень (ADR)
+│       └── 0001..0016-*.md     # Окремі ADR
+├── migrations/
+│   ├── 001_initial_schema.sql  # 8 нативних ENUM, 13 таблиць, PK/FK/UNIQUE/CHECK
+│   ├── 002_add_indexes.sql     # pg_trgm та 18 явних індексів (B-tree, GIN, partial UNIQUE)
+│   └── seed.sql                # Ідемпотентні демо-дані (6 місяців, 3 рівні жанрів, uk/en/zh)
+├── src/
+│   └── OnlineLibrary.Api/
+│       ├── Controllers/        # HTTP-маршрути, коди відповідей, OpenAPI
+│       ├── DTOs/               # Контракти запитів (DataAnnotations) і відповідей
+│       ├── Mappers/            # Ручні статичні мапери Entity <-> DTO (ToDto)
+│       ├── Services/           # Бізнес-логіка, перевірка ролей, транзакції, блокування
+│       ├── Repositories/       # Доступ до даних (EF Core + параметризований raw SQL)
+│       ├── Models/             # 13 сутностей і 8 enum-типів із [PgName]
+│       ├── Data/               # AppDbContext, конфігурації, Global Query Filters, DbUp
+│       └── Exceptions/         # Доменні винятки й GlobalExceptionHandler (ProblemDetails)
+└── tests/
+    └── OnlineLibrary.Tests/
+        ├── Unit/               # 17 unit-тестів (PasswordHasher, мапери, безпека DTO, валідація, помилки)
+        └── Integration/        # 26 integration-тестів проти postgres-test (5433)
+```
+
+Архітектурне правило залежностей: **`Controllers → Services → Repositories → Data (AppDbContext) → PostgreSQL`**. Контролери не звертаються до `AppDbContext` чи репозиторіїв напряму, а поля `pass_hash` і `deleted_at` ніколи не потрапляють у вихідні DTO.
+
+### Додаткова документація
+- [`docs/schema.md`](docs/schema.md) — повний опис схеми БД (BCNF), ER-діаграма, індекси та компроміси дизайну.
+- [`docs/architecture.md`](docs/architecture.md) — опис шарів, моделі доступу без JWT, стратегії блокувань і матриці помилок.
+- [`docs/queries.md`](docs/queries.md) — бізнес-питання, точний SQL із `AnalyticsRepository.cs` та фактичний вивід на `seed.sql`.
+- [`docs/adr/README.md`](docs/adr/README.md) — реєстр усіх 16 архітектурних рішень (`ADR-0001..0016`).
+
+---
+
+## Ключові сценарії роботи з БД
+
+- **Комплексне створення в транзакції (з `ROLLBACK` при збоях):**
+  - `POST /api/users/register` — атомарне створення `users` + `user_profile` + `user_subscription` із PBKDF2-хешуванням пароля.
+  - `POST /api/books` — атомарне створення `book` + `book_metadata` + зв'язків `book_author` (1+) і `book_genre` (1+).
+- **Оновлення з контролем конкурентності:**
+  - *Оптимістичне блокування* за `version` для `book` і `rate` (`expectedVersion` → `409 Conflict` при розбіжності).
+  - *Песимістичне блокування* `SELECT ... FOR UPDATE` усередині транзакції для `user_subscription` (`PUT /api/users/{id}/subscription`).
+- **Гібридне видалення:**
+  - *Hard delete (`DELETE`)* — для книжкових полиць (`shelf` із `ON DELETE CASCADE` на `book_on_shelf`) та чернеток книг (`status = 'draft'`).
+  - *Soft delete (`deleted_at`)* — для користувачів (`users`), опублікованих/архівних книг (`book`) і відгуків (`rate`) із автоматичною фільтрацією через EF Core Global Query Filters та збереженням історичного співавторства (`ADR-0007`, `ADR-0016`).
+- **Прості `SELECT`-запити:**
+  - Пошук і фільтрація каталогу книг із `JOIN book_metadata`, триграмним пошуком `ILIKE` (`pg_trgm`), фільтрацією за піддеревом жанрів, сортуванням і пагінацією.
+  - Публічна стрічка схвалених відгуків книги із сортуванням (`rating` з `NULLS LAST`) та пагінацією.
+  - Списки підписок користувача на авторів і жанри та список підписників автора.
+- **Складні аналітичні запити (параметризований raw SQL):**
+  1. Топ-N книг у кожному кореневому жанрі (рекурсивний CTE + `ROW_NUMBER()`).
+  2. Аналітика та рейтинг авторів (`DENSE_RANK()`, `GROUP BY ... HAVING`, сегментація через `CASE`).
+  3. Помісячна динаміка платформи (`generate_series`, `LAG()`, накопичувальні суми `SUM(...) OVER`).
+  4. Матриця каталогу за `subscription_level` і мовою книги (`LEFT JOIN`, `COALESCE`, `NULLIF`, частка каталогу у `%`).
+
+---
+
+## Огляд HTTP-ендпоінтів
+
+| Група | Метод і маршрут | Призначення |
+|---|---|---|
+| **Health** | `GET /health` | Перевірка стану API та підключення до PostgreSQL |
+| **Users** | `POST /api/users/register` | Транзакційна реєстрація користувача з профілем і підпискою |
+| | `GET /api/users`, `GET /api/users/{id}` | Пошук/список користувачів (пагінація) та деталі профілю |
+| | `PUT /api/users/{id}/profile` | Оновлення профілю користувача |
+| | `PUT /api/users/{id}/subscription` | Зміна або продовження тарифу (`SELECT ... FOR UPDATE`) |
+| | `PATCH /api/users/{id}/role` | Зміна ролі (лише `admin`) |
+| | `DELETE /api/users/{id}?actorUserId=...` | М'яке видалення користувача (`deleted_at`) |
+| **Genres** | `GET /api/genres`, `GET /api/genres/tree`, `GET /api/genres/{id}` | Список жанрів, повне дерево й піддерево (`WITH RECURSIVE`) |
+| | `POST /api/genres`, `PUT /api/genres/{id}`, `DELETE /api/genres/{id}` | Керування жанрами (`mod`/`admin`, захист від циклів, `ON DELETE SET NULL`) |
+| **Books** | `GET /api/books`, `GET /api/books/{isbn}` | Пошук і фільтрація каталогу з пагінацією та деталі книги |
+| | `POST /api/books` | Транзакційне створення книги з метаданими, авторами й жанрами |
+| | `PUT /api/books/{isbn}`, `PATCH /api/books/{isbn}/status` | Оновлення даних і зміна статусу з оптимістичним блокуванням (`version`) |
+| | `DELETE /api/books/{isbn}?actorUserId=...` | Гібридне видалення (hard для `draft`, soft для `published`/`archived`) |
+| **Shelves** | `GET /api/shelves`, `GET /api/shelves/{id}` | Список системних і користувацьких полиць та книги на полиці |
+| | `POST /api/shelves`, `PUT /api/shelves/{id}`, `DELETE /api/shelves/{id}` | Створення, редагування та hard delete полиці (`ON DELETE CASCADE`) |
+| | `POST /api/shelves/{id}/books`, `DELETE /api/shelves/{id}/books/{isbn}` | Додавання та вилучення книги з полиці |
+| **Rates** | `GET /api/books/{isbn}/rates`, `GET /api/users/{userId}/rates`, `GET /api/rates/{id}` | Стрічка схвалених відгуків книги, відгуки користувача, деталі |
+| | `GET /api/rates/moderation` | Черга модерації (`mod`/`admin`) |
+| | `POST /api/rates`, `PUT /api/rates/{id}` | Створення коментаря/рецензії (`uq_rate_active_review`) та редагування |
+| | `PATCH /api/rates/{id}/moderate` | Модерація рецензії (`mod`/`admin`, перевірка `version`) |
+| | `DELETE /api/rates/{id}?actorUserId=...` | М'яке видалення відгуку (звільняє частковий унікальний індекс) |
+| **Subscriptions** | `GET /api/users/{userId}/subscriptions`, `GET /api/users/{authorId}/followers` | Підписки користувача на авторів/жанри та підписники автора |
+| | `POST/PATCH/DELETE /api/subscriptions/authors...` | Підписка на автора, зміна сповіщень, відписка |
+| | `POST/PATCH/DELETE /api/subscriptions/genres...` | Підписка на жанр, зміна сповіщень, відписка |
+| **Analytics** | `GET /api/analytics/top-books-by-root-genre` | Топ-N книг за кожним кореневим жанром |
+| | `GET /api/analytics/authors` | Аналітика й сегментація авторів |
+| | `GET /api/analytics/monthly-dynamics` | Помісячна динаміка реєстрацій, книг і відгуків |
+| | `GET /api/analytics/catalog-matrix` | Матриця каталогу за рівнем доступу та мовою книги |
+
+> Значення enum у JSON серіалізуються в форматі `snake_case_lower` (наприклад: `admin`, `mod`, `basic`, `premium`, `draft`, `published`, `archived`, `uk`, `en`, `zh`, `recommend`). Ідентифікація виконавця реалізована за `ADR-0009` через `actorUserId` / `moderatorUserId` без JWT.
+
+---
